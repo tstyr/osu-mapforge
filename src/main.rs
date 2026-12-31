@@ -39,6 +39,11 @@ enum Cmd {
     },
     /// AIを使えるようにする（約 0.9GB をダウンロード）
     AiSetup,
+    /// AIがこのPCで正しく動くかと、その速さを確かめる
+    AiTest {
+        #[command(flatten)]
+        on: Where,
+    },
     /// 使えるGPUを表示する
     Gpus,
 }
@@ -189,6 +194,14 @@ fn main() {
                 Ok(())
             }
             Some(Cmd::AiSetup) => ai::setup::setup(&say),
+            Some(Cmd::AiTest { on }) => {
+                anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");
+                let mut m = ai::Model::open(&ai::setup::dir(), on.device(), &say)?;
+                let speed = m.speed()?;
+                println!("正しく動いています。{} で 1秒に {speed:.0} 単語", m.device());
+                println!("目安: 4分の曲の1譜面で 1万5千単語ほど");
+                Ok(())
+            }
             Some(Cmd::Gpus) => {
                 let all = ai::gpu::list();
                 let best = ai::gpu::best(&all).map(|g| g.id);

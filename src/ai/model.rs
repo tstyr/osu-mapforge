@@ -22,6 +22,9 @@ const LAYERS: usize = 12;
 /// そこで長さを固定したものを段階ごとに用意し、窓に合う最小のものを使う。
 const SIZES: [(usize, usize); 3] = [(512, 640), (1024, 1280), (MAX_TOKENS, MAX_TOKENS)];
 
+/// `Model::probe` の正しい答え（CPU で計算）
+const EXPECT: [f32; 10] = [-2.96, 2.25, 3.60, 1.58, 3.12, -2.40, 0.68, 2.13, 1.47, 2.14];
+
 /// どこで動かすか
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Device {
@@ -179,7 +182,7 @@ impl Model {
             log("CPUで動かします（GPUより数倍遅くなります）");
             return Self::load(dir, None);
         };
-        match Self::load(dir, Some(g.clone())) {
+        match Self::load(dir, Some(g.clone())).and_then(Self::checked) {
             Ok(m) => {
                 log(&format!("GPUで動かします: {}", g.name));
                 Ok(m)
@@ -201,7 +204,7 @@ impl Model {
         for (name, v) in names("cross", "k", "v").zip(&mut cross) {
             io.bind_output(name, v)?;
         }
-        let mut m = Self {
+        let m = Self {
             stop: Arc::default(),
             dir: dir.to_path_buf(),
             gpu,
@@ -210,15 +213,44 @@ impl Model {
             cross,
             decoders: Default::default(),
         };
-        // 動かないGPUをここで見つけて、始めてから失敗するのを防ぐ
-        m.listen(&[0.0; WINDOW])?;
-        let d = m.decoder(1)?;
-        d.read(&[1], 0)?;
-        let l = d.read(&[1], 1)?;
-        if l.iter().any(|v| !v.is_finite()) {
-            bail!("計算結果が壊れています");
-        }
         Ok(m)
+    }
+
+    /// 決まった入力の答えを、CPU で出しておいた値と比べる。GPU やドライバによっては、
+    /// エラーを出さずに間違った値を返すことがあるので、譜面を作り始める前に見つける。
+    fn checked(mut self) -> Result<Self> {
+        let got = self.probe()?;
+        let off = got.iter().zip(&EXPECT).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        // NaN のときも通さない
+        if got.iter().any(|v| v.is_nan()) || off > 1.0 {
+            bail!("計算結果が正しくありません（ずれ {off:.1}）。ドライバを更新すると直ることがあります");
+        }
+        Ok(self)
+    }
+
+    /// 一定間隔の打音を聴かせ、まとめ読みと1語読みの後の得点をいくつか抜き出す（平均との差）。
+    fn probe(&mut self) -> Result<Vec<f32>> {
+        let click = |i: usize| if i % 8000 < 400 { ((i % 40) as f32 / 20.0 - 1.0) * 0.8 } else { 0.0 };
+        self.listen(&(0..WINDOW).map(click).collect::<Vec<_>>())?;
+        let ids: Vec<i64> = (0..100).map(|i| i * 37 % 4000 + 5).collect();
+        let d = self.decoder(ids.len())?;
+        let mut out = vec![];
+        for l in [d.read(&ids, 0)?, d.read(&[1234], ids.len())?] {
+            let mean = l.iter().sum::<f32>() / l.len() as f32;
+            out.extend(l.iter().skip(7).step_by(1000).map(|v| v - mean));
+        }
+        Ok(out)
+    }
+
+    /// 1秒に書ける単語の数。
+    pub fn speed(&mut self) -> Result<f64> {
+        let d = self.decoder(1)?;
+        d.read(&[1], 0)?;
+        let t = std::time::Instant::now();
+        for i in 1..200 {
+            d.read(&[1], i)?;
+        }
+        Ok(199.0 / t.elapsed().as_secs_f64())
     }
 
     pub fn device(&self) -> &str {
@@ -261,6 +293,9 @@ impl Model {
         let mut d = self.decoder(all.len())?;
         let mut logits = d.read(&all, 0)?;
         while all.len() < MAX_TOKENS {
+            if logits[0].is_nan() {
+                bail!("{} の計算が途中で壊れました。--cpu を付けると動くことがあります", self.device());
+            }
             let t = pick(&mut logits);
             all.push(t);
             if rules.ends(t) {
@@ -275,5 +310,26 @@ impl Model {
             };
         }
         Ok(all.split_off(prompt.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// モデルを入れてある PC でだけ動く。GPU があればそちらも確かめる。EXPECT を作り直すときは表示された値を写す。
+    #[test]
+    fn gives_the_expected_answer() {
+        if !super::super::setup::ready() {
+            return;
+        }
+        let mut m = Model::load(&super::super::setup::dir(), None).unwrap();
+        println!("{:.2?}", m.probe().unwrap());
+        m.checked().unwrap();
+        if let Some(g) = gpu::best(&gpu::list()) {
+            let mut m = Model::load(&super::super::setup::dir(), Some(g.clone())).unwrap();
+            println!("{:.2?} {}", m.probe().unwrap(), g.name);
+            m.checked().unwrap();
+        }
     }
 }

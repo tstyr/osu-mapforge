@@ -31,6 +31,10 @@ pub fn listen_track(audio: &Audio) -> Vec<f32> {
 /// 試作に使う長さ (秒) と、そこの★が曲全体の★に占める割合（人の譜面 150 枚での中央値）
 const TRIAL: f64 = 25.0;
 const TRIAL_SHARE: f64 = 0.92;
+const TRIES: usize = 2;
+/// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない
+const SLOPE: f64 = 0.93;
+const MAX_ASK: f64 = 8.0;
 
 /// 何を作るか
 pub enum Job {
@@ -62,40 +66,33 @@ pub fn make_map(
     let share = if trial.is_some() { TRIAL_SHARE } else { 1.0 };
     let mut tried: Vec<(f64, f64)> = vec![];
     let mut whole: Option<Made> = None;
-    let mut ask = stars;
-    for _ in 0..3 {
+    let mut ask = next_ask(&[], stars);
+    for _ in 0..TRIES {
         let made = run(ask, trial, "AIで難しさを合わせています")?;
         let got = made.stars / share;
-        let better = tried.iter().all(|t| (got - stars).abs() < (t.1 - stars).abs());
         tried.push((ask, got));
-        if trial.is_none() && better {
+        let miss = (got - stars).abs();
+        if trial.is_none() && whole.as_ref().is_none_or(|w| miss < (w.stars - stars).abs()) {
             whole = Some(made);
         }
         let next = next_ask(&tried, stars);
-        if (got - stars).abs() < 0.3 || (next - ask).abs() < 0.2 {
+        let settled = miss < 0.35 || (next - ask).abs() < 0.3;
+        ask = next;
+        if settled {
             break;
         }
-        ask = next;
     }
     match whole {
         Some(m) => Ok(m),
-        None => {
-            let miss = |t: &&(f64, f64)| (t.1 - stars).abs();
-            let best = tried.iter().min_by(|a, b| miss(a).total_cmp(&miss(b))).unwrap();
-            run(best.0, None, "AIで生成中")
-        }
+        None => run(ask, None, "AIで生成中"),
     }
 }
 
-/// これまでの (指示, 結果) から、次の指示を決める。
+/// これまでの (指示, 結果) から、次の指示を決める。同じ指示でも結果は ±0.3 ほどばらつくので、
+/// 効き方の傾きは測定値に固定し、曲ごとのずれだけを平均から求める。
 fn next_ask(tried: &[(f64, f64)], stars: f64) -> f64 {
-    let (ask, got) = *tried.last().unwrap();
-    // 指示を1上げても★は1も上がらないことが多い。2回目からは実際の効き方を使う
-    let slope = match tried {
-        [.., a, b] if (b.0 - a.0).abs() > 0.1 => ((b.1 - a.1) / (b.0 - a.0)).clamp(0.35, 1.5),
-        _ => 0.8,
-    };
-    (ask + (stars - got) / slope).clamp(1.0, 10.0)
+    let shift = tried.iter().map(|t| t.1 - SLOPE * t.0).sum::<f64>() / tried.len().max(1) as f64;
+    ((stars - shift) / SLOPE).clamp(1.0, MAX_ASK)
 }
 
 /// いちばん盛り上がる所（ms）
@@ -248,10 +245,11 @@ mod tests {
     }
 
     #[test]
-    fn ask_follows_the_measured_response() {
-        assert!((next_ask(&[(5.0, 4.2)], 5.0) - 6.0).abs() < 1e-9);
-        assert!((next_ask(&[(5.0, 4.0), (6.0, 4.5)], 5.0) - 7.0).abs() < 1e-9);
-        assert_eq!(next_ask(&[(5.0, 2.0), (9.0, 2.1)], 5.0), 10.0);
+    fn ask_learns_the_song() {
+        assert!((next_ask(&[], 4.65) - 5.0).abs() < 1e-9);
+        // 1つ分低く出る曲では、その分だけ高く頼む
+        assert!((next_ask(&[(5.0, 3.65)], 4.65) - (5.0 + 1.0 / SLOPE)).abs() < 1e-9);
+        assert_eq!(next_ask(&[(8.0, 5.0)], 7.0), MAX_ASK);
     }
 
     #[test]
