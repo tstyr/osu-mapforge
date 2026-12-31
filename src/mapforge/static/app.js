@@ -274,6 +274,6 @@ function setStyles(list, pick) {
 }
 api("/api/status").then((s) => {
   aiReady = s.ai; setStyles(s.styles, "default");
-  if (!aiReady) { document.querySelector("[value=ai]").disabled = true; $("aiNote").textContent = "準備が必要: mapforge ai-setup"; }
+  if (!aiReady) { document.querySelector("[value=ai]").disabled = true; $("aiNote").textContent = "準備が必要: uv run mapforge ai-setup"; }
 });
 sync(); frame();

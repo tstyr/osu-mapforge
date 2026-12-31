@@ -134,7 +134,7 @@ def _generate(
 ) -> Result:  # fmt: skip
     """拍の情報はこちらから渡し、ノーツだけを AI に作らせる。"""
     if not ready():
-        raise RuntimeError("AIがまだ準備できていません: mapforge ai-setup")
+        raise RuntimeError("AIがまだ準備できていません: uv run mapforge ai-setup")
     work = home() / "work" / uuid.uuid4().hex[:12]
     work.mkdir(parents=True)
     try:
