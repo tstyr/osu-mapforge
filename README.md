@@ -2,15 +2,14 @@
 
 好きな曲を入れると、osu! の譜面 (`.osz`) を作るツールです。BPMと拍を自動で調べ、曲に合うリズムでノーツを置き、目標の★に合わせます。すべて自分のPCの中で動きます。
 
+- Rust 製の exe 1つ（約15MB）。Python も ffmpeg も要りません
+- AIは DirectX 12 対応のGPUなら NVIDIA / AMD / Intel を問わず動く作りです（[確認状況](#gpuの確認状況)）
+
 ## 使い方
 
-```powershell
-winget install astral-sh.uv      # 初回だけ
-uv sync
-uv run mapforge ui               # ブラウザで画面が開く
-```
+`mapforge.exe` をダブルクリックすると、ブラウザに画面が開きます。
 
-1. 曲を画面に落とす（mp3 / ogg / wav / flac / m4a など）
+1. 曲を画面に落とす（mp3 / ogg / wav / flac / m4a / opus）
 2. 「拍の音を鳴らす」で、拍が曲と合っているか聴く。ずれていたら `÷2` `×2` `裏拍へ` `±5` で直す
 3. 作り方と★を選んで「譜面を作る」
 4. 気に入らない所は、下の帯をドラッグして「選んだ範囲を作り直す」
@@ -21,59 +20,61 @@ uv run mapforge ui               # ブラウザで画面が開く
 コマンドでも使えます。
 
 ```powershell
-uv run mapforge make 曲.mp3 --stars 2.3 3.5 5
-uv run mapforge make 曲.mp3 --engine ai --stars 4.5 -v
-uv run mapforge make 曲.mp3 --bpm 174 --offset 1234
+mapforge make 曲.mp3 --stars 2.3 3.5 5
+mapforge make 曲.mp3 --engine ai --stars 4.5
+mapforge make 曲.mp3 --bpm 174 --offset 1234
 ```
 
 ## 3つの作り方
 
 | | 仕組み | 必要なもの | 時間の目安 |
 |---|---|---|---|
-| **A ルール** `rule` | 打点の強さと拍の重みで位置を選び、三角・四角・往復などの図形で配置 | なし | 数秒 |
-| **B 手本** `style`（標準） | 実譜面で学習した小型モデルが叩く位置を選び、人が作った譜面から同じリズムの形を探してつなぐ | 手本 | 数秒 |
-| **C AI** `ai` | 公開モデル [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) V32 が全体を作る | NVIDIA GPU 推奨、約7GB | GTX 1070 で3分44秒の曲が約3分 |
+| **A ルール** `rule` | 打点の強さと拍の重みで位置を選び、三角・四角・往復などの図形で配置 | なし | 1秒未満 |
+| **B 手本** `style`（標準） | 実譜面で学習した小型モデルが叩く位置を選び、人が作った譜面から同じリズムの形を探してつなぐ | 手本 | 1秒未満 |
+| **C AI** `ai` | 公開モデル [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) V32 が全体を作る | 約0.9GBのダウンロード | GTX 1070 で曲の長さの0.6〜2倍（3分44秒の曲で3分） |
 
 ### 手本を作る（B）
 
-手本は他の人の譜面の形を含むため、リポジトリには入っていません。無くても B は動きますが、配置はルールで補います。どちらかで用意してください。
+手本は他の人の譜面の形を含むため、配布物には入っていません。無くても B は動きますが、配置はルールで補います。
 
-```powershell
-# 好きな譜面から（画面の「増やす」からもできる）
-uv run mapforge learn "C:\...\osu!\Songs\好きな譜面" --name mystyle
-
-# いろいろな作者の譜面 約1,700枚から標準の手本を作る（約1GBを取得）
-uv run python scripts/fetch_reference.py
-uv run python scripts/build_style.py
-```
+- 画面の「増やす」から `.osz` / `.osu` を選ぶ。osu! (stable / lazer) が入っていれば「osu! の譜面から覚える」1つで済みます
+- コマンドなら `mapforge learn`（入っている osu! の譜面から）、または `mapforge learn "C:\...\好きな譜面" --name mystyle`
 
 ### AIを使えるようにする（C）
 
-```powershell
-uv run mapforge ai-setup
-```
+画面で「AI」を選んで「AIを使えるようにする」を押すか、`mapforge ai-setup` を実行します。途中で止めても続きから再開します。
 
-本体とは別の環境に入ります。PyTorch は GTX 10 シリーズでも動く CUDA 12.6 版です。
+- GPUは専用メモリが最も多いものを自動で選びます。変えるときは `mapforge gpus` で番号を見て `mapforge ui --gpu 1`
+- 始める前に決まった計算をさせ、答えが正しいかを確かめます。`mapforge ai-test` で、正しく動くかと速さをいつでも確認できます
+- GPUのメモリは最大で約 3.7GB 使います。2分使わなければ空けます
+- GPUで動かせないときや、答えが正しくないときは自動でCPUに切り替えます（かなり遅くなります）
+- `onnxruntime.dll` を読み込めないと出たら、[Visual C++ 再頒布可能パッケージ](https://aka.ms/vs/17/release/vc_redist.x64.exe) を入れてください
+
+### GPUの確認状況
+
+| | |
+|---|---|
+| NVIDIA GTX 1070 | 動作確認済み。元の PyTorch 版と同じ入力で、得点と選ぶ単語が一致 |
+| CPU (i7-6700) | 動作確認済み。60秒の曲で約5分 |
+| **AMD / Intel** | **実機では未確認**。同じ DirectML 経由で、メーカー専用の機能は使っていません |
 
 ## 精度
 
-`scripts/evaluate.py` で、実際の譜面 411 曲と比べた結果です。
+`cargo run --release --example corpus` で、実際の譜面 411 曲と比べた結果です。
 
 | 項目 | 結果 |
 |---|---|
-| 曲だけを渡したとき、叩く位置が人の譜面と一致する度合い（B、F1、±20ms、40曲） | ★2.2 で 0.53、★3.5 で 0.64、★5 で 0.71、★6.2 で 0.77 |
-| 同じく、拍とノーツ数は正解を渡して位置選びだけを比べた場合（83曲） | B 0.69 / A 0.60 / 拍だけで選ぶ 0.57 |
-| 参考: 作者も譜面セットも違い、★が近い人の譜面同士（23曲172組、±12ms） | 平均 0.59、中央 0.71 |
-| 目標の★とのずれ（B、160譜面） | 中央 0.04、9割が 0.14 以内 |
-| BPMと表拍の両方が正しい曲（テンポ一定、判定器の学習に使っていない曲） | 83〜87% |
+| 拍とノーツ数は正解を渡し、叩く位置選びだけを比べた一致度（F1、学習に使っていない83曲） | B 0.68 / A 0.59 / 拍だけで選ぶ 0.57 |
+| 参考: 作者も譜面セットも違い、★が近い人の譜面同士（旧版で測定） | 平均 0.59、中央 0.71 |
+| 目標の★とのずれ（A・B、144譜面） | 中央 0.03〜0.06、9割が 0.31 以内 |
+| BPMと表拍の両方が正しい曲 | 86% |
+| 　倍・半分・裏拍の違いを許した場合（画面のボタン1つで直せる） | 96% |
 | 途中でテンポが変わる曲で、拍が合う割合 | 約 49% |
-| 拍の位置のずれ（拍が合った曲） | 中央 2ms、9割が ±12ms 以内 |
+| 拍の位置のずれ（拍が合った曲） | 中央 2ms |
 
-リズムの比較は、リズムモデルの学習に使っていない曲で行っています。
+C（AI）の★は A・B ほど正確には合いません。一部を試作して指示を合わせますが、5曲で試した結果は、ずれが 0.04〜0.84（中央 0.32）でした。0.7 を超えて外れたときは画面に注意が出ます。★6 前後が上限の目安です。
 
-外れの多くは「BPMが倍・半分」か「表と裏が逆」で、画面のボタン1つで直せます。テンポが途中で変わる曲は、BPMを手で入れて一定として扱うか、osu! のエディタで赤線を直してください。
-
-一致度は「人の譜面と同じ場所を叩くか」だけを見た数字で、面白さを測ったものではありません。
+テンポが途中で変わる曲は、BPMを手で入れて一定として扱うか、osu! のエディタで赤線を直してください。一致度は「人の譜面と同じ場所を叩くか」だけを見た数字で、面白さを測ったものではありません。
 
 ## 知っておくこと
 
@@ -82,29 +83,43 @@ uv run mapforge ai-setup
 - スピナー、1/6・1/8 の細かいリズム、4拍子以外の小節は作りません（AIを除く）。
 - osu!standard 専用です。
 
-## 中身
+## 開発
 
-```
-src/mapforge/
-  analysis.py    打点、BPM、拍、小節の頭
-  rhythm.py      どこを叩くか（A: ルール / B: 学習モデル）
-  placement.py   どこに置くか（A: 図形 / B: 手本の形をつなぐ）
-  style.py       手本
-  generate.py    全体の流れと★合わせ
-  ai.py          C の呼び出し
-  check.py       できた譜面の検査（画面外、重なり、拍ずれ、長さ）
-  web.py static/ 画面
-scripts/         参考譜面の取得、学習、評価
+```powershell
+cargo build --release      # target/release/mapforge.exe
+cargo test
 ```
 
-`data/rhythm.npz` は、公開データセット [project-riz/osu-beatmaps](https://huggingface.co/datasets/project-riz/osu-beatmaps)（研究目的、osu! 利用規約）の一部で学習した重みです。譜面や音源そのものは含みません。
+開発中（`target/` の下で動かしたとき）は、AIモデルや手本をリポジトリの `.local/` に置きます。配布した exe では `%LOCALAPPDATA%\mapforge` です。環境変数 `MAPFORGE_HOME` で変えられます。
+
+```
+src/
+  audio.rs       音声の読み込みと変換
+  analysis.rs    打点、BPM、拍、小節の頭
+  rhythm.rs      どこを叩くか（A: ルール / B: 学習モデル）
+  placement.rs   どこに置くか（A: 図形 / B: 手本の形をつなぐ）
+  style.rs       手本
+  generate.rs    A・B の流れと★合わせ
+  ai/            C: 導入、GPU選び、モデル実行、生成ループ、譜面への組み立て
+  check.rs       できた譜面の検査（画面外、重なり、拍ずれ、長さ）
+  project.rs     1曲ぶんの作業と .osz へのまとめ
+  web.rs         画面のサーバー（画面そのものは assets/ui/）
+examples/        評価と、AI部分の確認
+scripts/         参考譜面の取得、学習、AIモデルの ONNX への書き出し（ここだけ Python）
+```
 
 リズムモデルを学習し直すとき:
 
 ```powershell
-uv run python scripts/prepare_rhythm.py
-.local\venv-ai\Scripts\python scripts/train_rhythm.py   # PyTorch が要るので AI 用の環境で
-uv run python scripts/evaluate.py rhythm
+uv run scripts/fetch_reference.py                         # 約1GB
+cargo run --release --example corpus -- style             # 標準の手本
+cargo run --release --example corpus -- train-data
+uv run scripts/train_rhythm.py                            # data/rhythm.npz
+cargo run --release --example corpus -- rhythm
 ```
 
-テスト: `uv run pytest -n 4`
+## 使っているもの
+
+- `data/rhythm.npz` は、公開データセット [project-riz/osu-beatmaps](https://huggingface.co/datasets/project-riz/osu-beatmaps)（研究目的、osu! 利用規約）の一部で学習した重みです。譜面や音源そのものは含みません。
+- AIモデル: [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)（OliBomby、MIT）。重みは導入時に [Hugging Face](https://huggingface.co/OliBomby/Mapperatorinator-v32) から取得し、手元で変換します。`src/ai/` のトークン処理と後処理は、同プロジェクトの処理を Rust に移したものです（[ライセンス](assets/ai/LICENSE.Mapperatorinator)）。
+- 実行環境: ONNX Runtime（MIT）と DirectML。導入時に公式の配布物から取得します。

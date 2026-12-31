@@ -16,3 +16,4 @@ dist/
 *.m4a
 *.style.npz
 out/
+/target/

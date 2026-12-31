@@ -1,6 +1,10 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy>=2", "torch>=2.6"]
+# ///
 """リズムモデルの学習 (PyTorch, GPU)。5曲に1曲は学習に使わず、評価に回す。
 
-.local/rhythm_data.npz → src/mapforge/data/rhythm.npz
+.local/rhythm_data.npz（examples/corpus.rs の train-data が書き出す）→ data/rhythm.npz
 
 音を前後 30 目盛りまで見る畳み込み層と、直前の並びを見る層を足し合わせる。半分のバッチでは並びを
 隠して学習する。こうしないと、並びの真似だけで正答率が上がり、曲を聞かないモデルになる。
@@ -106,4 +110,4 @@ if __name__ == "__main__":
         if (k + 1) % 1500 == 0:
             print(k + 1, f"train {loss.item() / 2:.3f}", evaluate(), f"{time.time() - t0:.0f}s", flush=True)
     out = {k: v.detach().cpu().numpy().astype(np.float16) for k, v in net.state_dict().items()}
-    np.savez_compressed(ROOT / "src" / "mapforge" / "data" / "rhythm.npz", **out)
+    np.savez_compressed(ROOT / "data" / "rhythm.npz", **out)

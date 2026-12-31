@@ -1,0 +1,42 @@
+[package]
+name = "mapforge"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+description = "好きな曲から osu! の譜面 (.osz) を作るツール"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+clap = { version = "4.6", features = ["derive"] }
+fastrand = "2.5"
+half = "2.7"
+rayon = "1.12"
+realfft = "3.5"
+rosu-pp = "4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "alac"] }
+symphonia-adapter-libopus = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal"] }
+ureq = "3.6"
+vorbis_rs = "0.5"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml", "half", "api-24"] }
+ndarray = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[lints.clippy]
+needless_range_loop = "allow"
