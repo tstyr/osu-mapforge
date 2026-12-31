@@ -7,7 +7,7 @@
 
 ## 使い方
 
-`mapforge.exe` をダブルクリックすると、ブラウザに画面が開きます。
+[Releases](https://github.com/tstyr/osu-mapforge/releases/latest) から `mapforge-windows-x64.zip` を落として展開し、`mapforge.exe` をダブルクリックすると、ブラウザに画面が開きます。署名のない exe なので、Windows の警告が出たら「詳細情報」→「実行」を押してください。
 
 1. 曲を画面に落とす（mp3 / ogg / wav / flac / m4a / opus、30分まで）
 2. 「拍の音を鳴らす」で、拍が曲と合っているか聴く。ずれていたら `÷2` `×2` `裏拍へ` `±5` で直す
@@ -88,6 +88,7 @@ C（AI）の★は A・B ほど正確には合いません。一部を試作し�
 ```powershell
 cargo build --release      # target/release/mapforge.exe
 cargo test
+uv run scripts/licenses.py THIRD-PARTY.txt   # 配布物に入れるライセンス文
 ```
 
 開発中（`target/` の下で動かしたとき）は、AIモデルや手本をリポジトリの `.local/` に置きます。配布した exe では `%LOCALAPPDATA%\mapforge` です。環境変数 `MAPFORGE_HOME` で変えられます。
