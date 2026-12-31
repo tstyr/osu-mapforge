@@ -1,0 +1,18 @@
+.venv/
+.local/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+# 譜面・音源・学習済みスタイルはコミットしない（著作権と osu! 利用規約）
+*.osz
+*.osu
+*.mp3
+*.ogg
+*.wav
+*.flac
+*.opus
+*.m4a
+*.style.npz
+out/
