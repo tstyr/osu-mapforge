@@ -367,7 +367,7 @@ def _arc(a, b, c) -> list[tuple[float, float]]:
 
 
 def _resample(p: list[tuple[float, float]], length: float, step: float) -> list[tuple[float, float]]:
-    out, done, target = [p[0]], 0.0, step
+    out, done = [p[0]], 0.0
     n = max(1, math.ceil(length / step))
     marks = [length * (i + 1) / n for i in range(n)]
     k = 0
@@ -404,6 +404,18 @@ def _raw(o: HitObject) -> list[tuple[float, float]]:
     if o.curve == "B":
         return _bezier(pts)
     return pts
+
+
+def fit_inside(o: HitObject) -> None:
+    """画面からはみ出したノーツを内側へ寄せる。大きすぎるスライダーは縮めず、寄せるだけ。"""
+    p = curve_path(o) if o.kind == "slider" else [(o.x, o.y)]
+    move = []
+    for k, size in ((0, WIDTH), (1, HEIGHT)):
+        lo, hi = min(q[k] for q in p), max(q[k] for q in p)
+        move.append(math.ceil(-lo) if lo < 0 else -math.ceil(hi - size) if hi > size else 0)
+    if any(move):
+        o.x, o.y = o.x + move[0], o.y + move[1]
+        o.points = [(x + move[0], y + move[1]) for x, y in o.points]
 
 
 # ---- .osz -------------------------------------------------------------------

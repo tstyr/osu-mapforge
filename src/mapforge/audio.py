@@ -11,9 +11,9 @@ import numpy as np
 SR = 22050
 
 
-def _ffmpeg(args: list[str], what: str) -> bytes:
+def run_ffmpeg(args: list[str], what: str) -> bytes:
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", *args]
-    r = subprocess.run(cmd, capture_output=True)
+    r = subprocess.run(cmd, capture_output=True, check=False)
     if r.returncode:
         raise RuntimeError(f"{what}: {r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
     return r.stdout
@@ -24,7 +24,7 @@ def load(path: str | Path, sr: int = SR) -> np.ndarray:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
-    raw = _ffmpeg(["-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], "音声を読めません")
+    raw = run_ffmpeg(["-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], "音声を読めません")
     y = np.frombuffer(raw, np.float32).copy()
     if len(y) < sr * 5:
         raise ValueError("曲が短すぎます（5秒以上必要です）")
@@ -34,7 +34,7 @@ def load(path: str | Path, sr: int = SR) -> np.ndarray:
 def to_mp3(src: str | Path, dst: Path) -> Path:
     """必ず再エンコードする。こうすると解析と再生で先頭のずれ方が揃う。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    _ffmpeg(
+    run_ffmpeg(
         ["-y", "-i", str(src), "-vn", "-map_metadata", "-1", "-ar", "44100", "-ac", "2"]
         + ["-c:a", "libmp3lame", "-b:a", "192k", str(dst)],
         "mp3 に変換できません",
@@ -45,7 +45,7 @@ def to_mp3(src: str | Path, dst: Path) -> Path:
 def tags(path: str | Path) -> dict[str, str]:
     """title / artist を取り出す（なければ空）。"""
     try:
-        text = _ffmpeg(["-i", str(path), "-f", "ffmetadata", "-"], "tags").decode("utf-8", "replace")
+        text = run_ffmpeg(["-i", str(path), "-f", "ffmetadata", "-"], "tags").decode("utf-8", "replace")
     except RuntimeError:
         return {}
     out: dict[str, str] = {}

@@ -202,7 +202,8 @@ def by_rules(
     x = tick_features(f, g)
     onset = 0.9 * x[:, 0] + 0.7 * x[:, 1] + 1.0 * x[:, 2] + 0.5 * x[:, 3]
     p4 = np.round((g.pos % g.div) * 4 / g.div).astype(int)
-    metric = np.array([1.1, -0.35, 0.55, -0.35])[p4] + 0.3 * (g.pos == 0)
+    quarter = float(np.interp(stars, [3, 6], [-0.35, 0.15]))  # 難しいほど 1/4 も使う
+    metric = np.array([1.1, quarter, 0.55, quarter])[p4] + 0.3 * (g.pos == 0)
     s = onset + metric + 0.8 * x[:, 5]
     if active is not None:
         s = np.where(active, s, -np.inf)
