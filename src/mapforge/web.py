@@ -47,7 +47,9 @@ def _load_style(path: str, stamp: float) -> style.Style:
     return style.Style.load(Path(path))
 
 
-def get_style(name: str) -> style.Style:
+def get_style(name: str) -> style.Style | None:
+    if paths.default_missing(name):
+        return None
     p = paths.find_style(safe_name(name))
     return _load_style(str(p), p.stat().st_mtime)
 

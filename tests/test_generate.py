@@ -35,6 +35,11 @@ def test_notes_follow_the_drums(song):
     assert (off < 0.01).mean() > 0.9
 
 
+def test_style_engine_works_without_a_style(song):
+    r = make_map(song, 3.4, Options("style", None))
+    assert r.issues == [] and r.borrowed == 0
+
+
 def test_same_seed_same_map_and_seed_changes_it(song, style):
     a, b, c = (make_map(song, 3.4, Options("style", style, seed=s)).beatmap.dumps() for s in (5, 5, 6))
     assert a == b != c

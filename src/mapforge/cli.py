@@ -46,7 +46,13 @@ def cmd_make(a: argparse.Namespace) -> None:
     print(
         f"BPM {t.bpm:.3f}  1拍目 {t.segments[0].time * 1000:.0f}ms  テンポ区間 {len(t.segments)}  1拍を{song.div}分割"
     )
-    st = style.Style.load(paths.find_style(a.style)) if a.engine == "style" else None
+    st = None
+    if a.engine == "style" and paths.default_missing(a.style):
+        print(
+            "手本がまだ無いので、リズムだけ学習モデルで選び、配置はルールで作ります（README の「手本を作る」）"
+        )
+    elif a.engine == "style":
+        st = style.Style.load(paths.find_style(a.style))
     opt = generate.Options(engine=a.engine, style=st, seed=a.seed, density=a.density)
     results = []
     for x in a.stars or list(generate.PRESETS.values()):

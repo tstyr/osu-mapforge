@@ -14,6 +14,11 @@ def styles() -> Path:
     return home() / "styles"
 
 
+def default_missing(name: str) -> bool:
+    """標準の手本をまだ作っていない状態か。このときは B の配置をルールで補う。"""
+    return name in ("", "default") and not (styles() / "default.style.npz").is_file()
+
+
 def find_style(name: str = "default") -> Path:
     """名前かパスから手本を探す。"""
     for p in (Path(name), styles() / f"{name}.style.npz"):

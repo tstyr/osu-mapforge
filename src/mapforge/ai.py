@@ -84,24 +84,18 @@ def setup(log: Log = print) -> None:
         log("Mapperatorinator を取得します")
         run("git", "clone", "-q", REPO, repo)
     run("git", "-C", repo, "checkout", "-q", COMMIT)
-    # cu126 は GTX 10 シリーズ (Pascal) も動く最後の系統
-    index = "https://download.pytorch.org/whl/" + ("cu126" if shutil.which("nvidia-smi") else "cpu")
-    log("PyTorch と依存ライブラリを入れます（数分〜十数分）")
-    run(
-        uv,
-        "pip",
-        "install",
-        "--python",
-        _python(),
-        "torch==2.10.0",
-        "torchaudio==2.10.0",
-        "--index-url",
-        index,
-    )
+    # cu126 は GTX 10 シリーズ (Pascal) も動く最後の系統。+cu126 まで指定し、CPU版に置き換わるのを防ぐ
+    kind = "cu126" if shutil.which("nvidia-smi") else "cpu"
     req = root / "ai-req.txt"
     lines = (repo / "requirements.txt").read_text("utf-8").splitlines()
-    req.write_text("\n".join(x for x in lines if not x.lower().startswith(SKIP)), "utf-8")
-    run(uv, "pip", "install", "--python", _python(), "-r", req)
+    wanted = [x for x in lines if not x.lower().startswith(SKIP)]
+    req.write_text("\n".join([*wanted, f"torch==2.10.0+{kind}", f"torchaudio==2.10.0+{kind}"]), "utf-8")
+    log("PyTorch と依存ライブラリを入れます（数分〜十数分）")
+    index = f"https://download.pytorch.org/whl/{kind}"
+    run(
+        uv, "pip", "install", "--python", _python(), "-r", req,
+        "--extra-index-url", index, "--index-strategy", "unsafe-best-match",
+    )  # fmt: skip
     log("モデルを取得します（約 870MB）")
     code = (
         "from huggingface_hub import snapshot_download as d;"

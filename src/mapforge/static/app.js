@@ -270,7 +270,7 @@ $("learnForm").onsubmit = async (e) => {
 };
 function setStyles(list, pick) {
   $("style").replaceChildren(...list.map((n) => new Option(n === "default" ? "標準（いろいろな作者）" : n, n, false, n === pick)));
-  if (!list.length) { $("style").append(new Option("手本がありません", "")); document.querySelector("[value=rule]").checked = true; sync(); }
+  if (!list.includes("default")) $("style").prepend(new Option("手本なし（配置はルールで補う）", "", !list.length, !pick || pick === "default"));
 }
 api("/api/status").then((s) => {
   aiReady = s.ai; setStyles(s.styles, "default");
