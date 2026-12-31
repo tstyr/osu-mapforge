@@ -165,12 +165,6 @@ impl Tempo {
     }
 }
 
-/// start から stop の手前まで step 刻み
-fn steps(start: f64, stop: f64, step: f64) -> Vec<f64> {
-    let n = ((stop - start) / step).ceil().max(0.0) as usize;
-    (0..n).map(|i| start + step * i as f64).collect()
-}
-
 fn geomspace(a: f64, b: f64, n: usize) -> Vec<f64> {
     (0..n).map(|i| a * (b / a).powf(i as f64 / (n - 1) as f64)).collect()
 }

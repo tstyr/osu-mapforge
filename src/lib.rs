@@ -1,5 +1,6 @@
 //! 曲から osu!standard の譜面を作る。
 
+pub mod ai;
 pub mod analysis;
 pub mod audio;
 pub mod check;

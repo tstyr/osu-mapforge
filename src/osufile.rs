@@ -59,6 +59,9 @@ pub struct HitObject {
     pub slides: i32,
     pub length: f64,
     pub edge_sounds: Vec<i32>,
+    /// 音色 (通常音, 追加音)。0 は譜面の設定どおり
+    pub sample: (i32, i32),
+    pub edge_samples: Vec<(i32, i32)>,
 }
 
 impl HitObject {
@@ -76,6 +79,8 @@ impl HitObject {
             slides: 1,
             length: 0.0,
             edge_sounds: vec![],
+            sample: (0, 0),
+            edge_samples: vec![],
         }
     }
 
@@ -249,10 +254,11 @@ fn ascii(s: &str) -> String {
 
 fn dump_object(s: &mut String, o: &HitObject) {
     let nc = if o.new_combo { 4 } else { 0 };
+    let (normal, add) = o.sample;
     let _ = write!(s, "{},{},{},", o.x, o.y, o.time);
     let _ = match o.kind {
-        Kind::Circle => writeln!(s, "{},{},0:0:0:0:", 1 | nc, o.hitsound),
-        Kind::Spinner => writeln!(s, "{},{},{},0:0:0:0:", 8 | nc, o.hitsound, o.end_time),
+        Kind::Circle => writeln!(s, "{},{},{normal}:{add}:0:0:", 1 | nc, o.hitsound),
+        Kind::Spinner => writeln!(s, "{},{},{},{normal}:{add}:0:0:", 8 | nc, o.hitsound, o.end_time),
         Kind::Slider => {
             let _ = write!(s, "{},{},{}", 2 | nc, o.hitsound, o.curve);
             for (x, y) in &o.points {
@@ -261,8 +267,12 @@ fn dump_object(s: &mut String, o: &HitObject) {
             let edges: Vec<String> = (0..=o.slides as usize)
                 .map(|i| o.edge_sounds.get(i).copied().unwrap_or(0).to_string())
                 .collect();
-            let sets = vec!["0:0"; edges.len()].join("|");
-            writeln!(s, ",{},{},{},{sets},0:0:0:0:", o.slides, num(o.length), edges.join("|"))
+            let sets: Vec<String> = (0..edges.len())
+                .map(|i| o.edge_samples.get(i).copied().unwrap_or((0, 0)))
+                .map(|(a, b)| format!("{a}:{b}"))
+                .collect();
+            let (edges, sets) = (edges.join("|"), sets.join("|"));
+            writeln!(s, ",{},{},{edges},{sets},{normal}:{add}:0:0:", o.slides, num(o.length))
         }
     };
 }
@@ -369,12 +379,19 @@ fn parse_object(s: &str) -> Option<HitObject> {
     let mut o = HitObject::circle(float(f[2])? as i32, float(f[0])? as i32, float(f[1])? as i32);
     o.new_combo = t & 4 != 0;
     o.hitsound = f.get(4)?.trim().parse().ok()?;
+    let pair = |s: &str| {
+        let mut v = s.split(':').map(|x| x.trim().parse().unwrap_or(0));
+        (v.next().unwrap_or(0), v.next().unwrap_or(0))
+    };
+    let sample = |i: usize| f.get(i).map_or((0, 0), |s| pair(s));
     if t & 1 != 0 {
+        o.sample = sample(5);
         return Some(o);
     }
     if t & 8 != 0 {
         o.kind = Kind::Spinner;
         o.end_time = float(f.get(5)?)? as i32;
+        o.sample = sample(6);
         return Some(o);
     }
     if t & 2 == 0 {
@@ -392,6 +409,10 @@ fn parse_object(s: &str) -> Option<HitObject> {
     if let Some(e) = f.get(8).filter(|e| !e.is_empty()) {
         o.edge_sounds = e.split('|').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
     }
+    if let Some(e) = f.get(9).filter(|e| !e.is_empty()) {
+        o.edge_samples = e.split('|').map(pair).collect();
+    }
+    o.sample = sample(10);
     (!o.points.is_empty() && o.length > 0.0 && o.slides >= 1).then_some(o)
 }
 
@@ -405,12 +426,18 @@ pub fn dist(a: P, b: P) -> f64 {
 pub fn curve_path(o: &HitObject, step: f64) -> Vec<P> {
     let mut pts = vec![(o.x as f64, o.y as f64)];
     pts.extend(o.points.iter().map(|&(x, y)| (x as f64, y as f64)));
+    let raw = control_path(o.curve, &pts);
+    if raw.len() < 2 { vec![pts[0], pts[0]] } else { resample(&raw, o.length, step) }
+}
+
+/// 制御点だけで決まる通り道（長さの指定は考えない）。
+pub fn control_path(curve: char, pts: &[P]) -> Vec<P> {
     let mut raw = vec![];
-    if o.curve == 'P' && pts.len() == 3 {
+    if curve == 'P' && pts.len() == 3 {
         raw = arc(pts[0], pts[1], pts[2]);
     }
     if raw.is_empty() {
-        match o.curve {
+        match curve {
             'B' | 'P' => {
                 let mut seg = vec![pts[0]];
                 for w in pts.windows(2) {
@@ -425,11 +452,11 @@ pub fn curve_path(o: &HitObject, step: f64) -> Vec<P> {
                     raw.extend(bezier(&seg));
                 }
             }
-            'C' => raw = catmull(&pts),
-            _ => raw = pts.clone(),
+            'C' => raw = catmull(pts),
+            _ => raw = pts.to_vec(),
         }
     }
-    if raw.len() < 2 { vec![pts[0], pts[0]] } else { resample(&raw, o.length, step) }
+    raw
 }
 
 fn bezier(p: &[P]) -> Vec<P> {
@@ -602,6 +629,8 @@ mod tests {
         s.slides = 2;
         s.length = 70.0;
         s.edge_sounds = vec![0, 8, 4];
+        s.edge_samples = vec![(1, 2), (0, 0), (2, 3)];
+        s.sample = (2, 1);
         let mut m = Beatmap { title: "夜の歌 Night".into(), ..Default::default() };
         m.timing = vec![TimingPoint::red(20.125, 333.333333333, 4)];
         m.timing.push(TimingPoint { beat_length: -50.0, uninherited: false, ..TimingPoint::red(900.0, 1.0, 4) });

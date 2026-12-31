@@ -3,11 +3,17 @@
 PyTorch は使わず、safetensors の重みから計算グラフを直接組み立てる。
   encoder.onnx: メルスペクトログラム -> 各層の cross attention 用 K/V（1区間に1回）
   decoder.onnx: トークン列 + K/V キャッシュ -> 最後の位置のロジット
+重みそのもの (.bin) は配らず、どの重みをどこへ置くかの表 (weights.json) だけを書き出す。
+利用者の手元では、この表に従って Rust 側 (src/ai/setup.rs) が .bin を組み立てる。
+
 使い方: python scripts/export_onnx.py <gamemode=0 のフォルダ> <出力先> [--fp32]
+        出力のうち *.onnx と weights.json を assets/ai/ に置く
+必要なもの: pip install onnx safetensors numpy
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -155,6 +161,41 @@ def decoder(w: dict, fp16: bool, path: Path) -> None:
     g.save(path, inputs, outputs)
 
 
+def recipe(w: dict, out: Path) -> dict:
+    """できた .bin の各テンソルが、元の重みのどれを・どう切って・転置したものかを調べて表にする。"""
+    known: dict[bytes, dict] = {}
+    for key, a in w.items():
+        for n in (1, 2, 3):
+            if a.ndim not in (1, 2) and n > 1 or a.shape[0] % n:
+                continue
+            for i, part in enumerate(np.split(a, n)):
+                for t in (False, True) if a.ndim == 2 else (False,):
+                    for kind, dt in (("f16", np.float16), ("f32", np.float32)):
+                        b = np.ascontiguousarray((part.T if t else part).astype(dt)).tobytes()
+                        known.setdefault(
+                            hashlib.sha256(b).digest(), {"from": key, "part": [i, n], "t": t, "as": kind}
+                        )
+    files = {}
+    for f in ("encoder", "decoder"):
+        rows = []
+        for x in onnx.load(str(out / f"{f}.onnx"), load_external_data=False).graph.initializer:
+            at = {e.key: e.value for e in x.external_data}
+            if not at:
+                continue
+            with (out / at["location"]).open("rb") as fh:
+                fh.seek(int(at["offset"]))
+                b = fh.read(int(at["length"]))
+            how = {"rope.cos": {"make": "cos"}, "rope.sin": {"make": "sin"}, "pos": {"make": "count"}}
+            rows.append({"at": int(at["offset"]), "len": len(b)} | (how.get(x.name) or known[hashlib.sha256(b).digest()]))
+        files[f + ".bin"] = rows
+    files["mel.bin"] = [{"at": 0, "len": 513 * 128 * 4, "from": "spectrogram.transform.mel_scale.fb",
+                         "part": [0, 1], "t": False, "as": "f32"}]  # fmt: skip
+    return {
+        k: {"size": (out / k).stat().st_size, "sha256": hashlib.sha256((out / k).read_bytes()).hexdigest(), "tensors": v}
+        for k, v in files.items()
+    }
+
+
 def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     src, out = Path(args[0]), Path(args[1])
@@ -164,11 +205,7 @@ def main() -> None:
     encoder(w, fp16, out / "encoder.onnx")
     decoder(w, fp16, out / "decoder.onnx")
     w["spectrogram.transform.mel_scale.fb"].astype("<f4").tofile(out / "mel.bin")
-    tok = json.loads((src / "tokenizer.json").read_text("utf-8"))
-    keep = ("context_sos", "context_eos", "event_ranges", "input_event_ranges", "event_start", "event_end",
-            "num_diff_classes", "max_difficulty", "num_cs_classes", "num_mapper_classes",
-            "num_descriptor_classes", "descriptor_idx", "vocab_size_in", "vocab_size_out")  # fmt: skip
-    (out / "tokens.json").write_text(json.dumps({k: tok[k] for k in keep}, ensure_ascii=False), "utf-8")
+    (out / "weights.json").write_text(json.dumps(recipe(w, out), separators=(",", ":")), "utf-8")
     for f in sorted(out.iterdir()):
         print(f"{f.name:14} {f.stat().st_size / 1e6:8.1f} MB")
 
