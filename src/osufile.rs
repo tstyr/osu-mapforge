@@ -1,0 +1,663 @@
+//! `.osu` / `.osz` の読み書き。osu!standard (mode 0) だけを扱う。
+
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+pub const WIDTH: f64 = 512.0;
+pub const HEIGHT: f64 = 384.0;
+pub const FINISH: i32 = 4;
+pub const CLAP: i32 = 8;
+const TAU: f64 = std::f64::consts::TAU;
+
+pub type P = (f64, f64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimingPoint {
+    pub time: f64,
+    /// 赤線: 1拍の長さ(ms)。緑線: -100/SV倍率
+    pub beat_length: f64,
+    pub meter: i32,
+    pub sample_set: i32,
+    pub volume: i32,
+    pub uninherited: bool,
+    pub kiai: bool,
+}
+
+impl TimingPoint {
+    pub fn red(time: f64, beat_length: f64, meter: i32) -> Self {
+        Self { time, beat_length, meter, sample_set: 2, volume: 60, uninherited: true, kiai: false }
+    }
+
+    pub fn sv(&self) -> f64 {
+        if self.uninherited { 1.0 } else { (-100.0 / self.beat_length).clamp(0.1, 10.0) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Circle,
+    Slider,
+    Spinner,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitObject {
+    pub time: i32,
+    pub x: i32,
+    pub y: i32,
+    pub kind: Kind,
+    pub new_combo: bool,
+    pub hitsound: i32,
+    /// スライダー・スピナーの終わり
+    pub end_time: i32,
+    pub curve: char,
+    /// 始点を除く制御点
+    pub points: Vec<(i32, i32)>,
+    pub slides: i32,
+    pub length: f64,
+    pub edge_sounds: Vec<i32>,
+}
+
+impl HitObject {
+    pub fn circle(time: i32, x: i32, y: i32) -> Self {
+        Self {
+            time,
+            x,
+            y,
+            kind: Kind::Circle,
+            new_combo: false,
+            hitsound: 0,
+            end_time: 0,
+            curve: 'L',
+            points: vec![],
+            slides: 1,
+            length: 0.0,
+            edge_sounds: vec![],
+        }
+    }
+
+    pub fn end(&self) -> i32 {
+        if self.kind == Kind::Circle { self.time } else { self.end_time }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Beatmap {
+    pub title: String,
+    pub artist: String,
+    pub creator: String,
+    pub version: String,
+    pub source: String,
+    pub tags: String,
+    pub audio_filename: String,
+    pub background: String,
+    pub preview_time: i32,
+    pub hp: f64,
+    pub cs: f64,
+    pub od: f64,
+    pub ar: f64,
+    pub slider_multiplier: f64,
+    pub tick_rate: f64,
+    pub stack_leniency: f64,
+    pub mode: i32,
+    pub timing: Vec<TimingPoint>,
+    pub breaks: Vec<(i32, i32)>,
+    pub objects: Vec<HitObject>,
+}
+
+impl Default for Beatmap {
+    fn default() -> Self {
+        Self {
+            title: "Untitled".into(),
+            artist: "Unknown".into(),
+            creator: "mapforge".into(),
+            version: "Normal".into(),
+            source: String::new(),
+            tags: String::new(),
+            audio_filename: "audio.mp3".into(),
+            background: String::new(),
+            preview_time: -1,
+            hp: 5.0,
+            cs: 4.0,
+            od: 7.0,
+            ar: 8.0,
+            slider_multiplier: 1.4,
+            tick_rate: 1.0,
+            stack_leniency: 0.7,
+            mode: 0,
+            timing: vec![],
+            breaks: vec![],
+            objects: vec![],
+        }
+    }
+}
+
+impl Beatmap {
+    pub fn has_red(&self) -> bool {
+        self.timing.iter().any(|p| p.uninherited)
+    }
+
+    pub fn red_at(&self, t: f64) -> &TimingPoint {
+        let mut reds = self.timing.iter().filter(|p| p.uninherited);
+        let mut cur = reds.next().expect("赤線がない譜面");
+        for p in reds {
+            if p.time <= t + 1.0 {
+                cur = p;
+            }
+        }
+        cur
+    }
+
+    pub fn sv_at(&self, t: f64) -> f64 {
+        self.timing.iter().take_while(|p| p.time <= t + 1.0).last().map_or(1.0, TimingPoint::sv)
+    }
+
+    /// 折り返しを含む全体の長さ(ms)
+    pub fn slider_duration(&self, o: &HitObject) -> f64 {
+        let t = o.time as f64;
+        let velocity = self.slider_multiplier * 100.0 * self.sv_at(t);
+        o.length / velocity * self.red_at(t).beat_length * o.slides as f64
+    }
+
+    pub fn dumps(&self) -> String {
+        let mut s = String::with_capacity(self.objects.len() * 60 + 2000);
+        let n = num;
+        let _ = write!(
+            s,
+            "osu file format v14\n\n[General]\nAudioFilename: {}\nAudioLeadIn: 0\nPreviewTime: {}\nCountdown: 0\n\
+             SampleSet: Soft\nStackLeniency: {}\nMode: {}\nLetterboxInBreaks: 0\nWidescreenStoryboard: 1\n\n\
+             [Editor]\nDistanceSpacing: 1\nBeatDivisor: 4\nGridSize: 4\nTimelineZoom: 1\n\n\
+             [Metadata]\nTitle:{}\nTitleUnicode:{}\nArtist:{}\nArtistUnicode:{}\nCreator:{}\nVersion:{}\n\
+             Source:{}\nTags:{}\nBeatmapID:0\nBeatmapSetID:-1\n\n\
+             [Difficulty]\nHPDrainRate:{}\nCircleSize:{}\nOverallDifficulty:{}\nApproachRate:{}\n\
+             SliderMultiplier:{}\nSliderTickRate:{}\n\n[Events]\n//Background and Video events\n",
+            self.audio_filename,
+            self.preview_time,
+            n(self.stack_leniency),
+            self.mode,
+            ascii(&self.title),
+            oneline(&self.title),
+            ascii(&self.artist),
+            oneline(&self.artist),
+            oneline(&self.creator),
+            oneline(&self.version),
+            oneline(&self.source),
+            oneline(&self.tags),
+            n(self.hp),
+            n(self.cs),
+            n(self.od),
+            n(self.ar),
+            n(self.slider_multiplier),
+            n(self.tick_rate),
+        );
+        if !self.background.is_empty() {
+            let _ = writeln!(s, "0,0,\"{}\",0,0", self.background);
+        }
+        s.push_str("//Break Periods\n");
+        for (a, b) in &self.breaks {
+            let _ = writeln!(s, "2,{a},{b}");
+        }
+        s.push_str("\n[TimingPoints]\n");
+        for p in &self.timing {
+            let _ = writeln!(
+                s,
+                "{},{},{},{},0,{},{},{}",
+                n(p.time),
+                n(p.beat_length),
+                p.meter,
+                p.sample_set,
+                p.volume,
+                p.uninherited as i32,
+                p.kiai as i32
+            );
+        }
+        s.push_str("\n\n[Colours]\n");
+        for (i, c) in ["255,140,170", "120,200,255", "255,215,110", "150,235,170"].iter().enumerate() {
+            let _ = writeln!(s, "Combo{} : {c}", i + 1);
+        }
+        s.push_str("\n[HitObjects]\n");
+        for o in &self.objects {
+            dump_object(&mut s, o);
+        }
+        s
+    }
+}
+
+/// 有効数字12桁。整数なら小数点を付けない。
+fn num(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return "0".into();
+    }
+    let digits = (11 - v.abs().log10().floor() as i32).clamp(0, 20) as usize;
+    let s = format!("{v:.digits$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+fn oneline(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Title / Artist は ASCII だけ。日本語名などは Unicode 側に残る。
+fn ascii(s: &str) -> String {
+    let out: String = oneline(s).chars().filter(char::is_ascii).collect();
+    let out = out.trim();
+    if out.is_empty() { "Untitled".into() } else { out.into() }
+}
+
+fn dump_object(s: &mut String, o: &HitObject) {
+    let nc = if o.new_combo { 4 } else { 0 };
+    let _ = write!(s, "{},{},{},", o.x, o.y, o.time);
+    let _ = match o.kind {
+        Kind::Circle => writeln!(s, "{},{},0:0:0:0:", 1 | nc, o.hitsound),
+        Kind::Spinner => writeln!(s, "{},{},{},0:0:0:0:", 8 | nc, o.hitsound, o.end_time),
+        Kind::Slider => {
+            let _ = write!(s, "{},{},{}", 2 | nc, o.hitsound, o.curve);
+            for (x, y) in &o.points {
+                let _ = write!(s, "|{x}:{y}");
+            }
+            let edges: Vec<String> = (0..=o.slides as usize)
+                .map(|i| o.edge_sounds.get(i).copied().unwrap_or(0).to_string())
+                .collect();
+            let sets = vec!["0:0"; edges.len()].join("|");
+            writeln!(s, ",{},{},{},{sets},0:0:0:0:", o.slides, num(o.length), edges.join("|"))
+        }
+    };
+}
+
+/// `.osu` を読む。壊れた行は飛ばす（古い譜面には珍しくない）。
+pub fn parse(text: &str) -> Beatmap {
+    let mut bm = Beatmap::default();
+    let mut kv = std::collections::HashMap::<&str, &str>::new();
+    let mut section = "";
+    let mut raw = vec![];
+    for line in text.lines() {
+        let s = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if s.is_empty() || s.starts_with("//") {
+            continue;
+        }
+        if let Some(name) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            section = name;
+            continue;
+        }
+        match section {
+            "General" | "Metadata" | "Difficulty" => {
+                if let Some((k, v)) = s.split_once(':') {
+                    kv.insert(k.trim(), v.trim());
+                }
+            }
+            "Events" => {
+                let f: Vec<&str> = s.split(',').collect();
+                if matches!(f[0], "2" | "Break") && f.len() > 2 {
+                    if let (Some(a), Some(b)) = (float(f[1]), float(f[2])) {
+                        bm.breaks.push((a as i32, b as i32));
+                    }
+                } else if f[0] == "0" && f.len() > 2 {
+                    bm.background = f[2].trim_matches('"').into();
+                }
+            }
+            "TimingPoints" => bm.timing.extend(parse_timing(s)),
+            "HitObjects" => raw.push(s),
+            _ => {}
+        }
+    }
+    let text = |a: &str, b: &str| {
+        kv.get(a).filter(|v| !v.is_empty()).or(kv.get(b)).copied().unwrap_or_default().to_string()
+    };
+    let num = |k: &str, d: f64| kv.get(k).and_then(|v| float(v)).unwrap_or(d);
+    bm.title = text("TitleUnicode", "Title");
+    bm.artist = text("ArtistUnicode", "Artist");
+    bm.creator = text("Creator", "");
+    bm.version = text("Version", "");
+    bm.source = text("Source", "");
+    bm.tags = text("Tags", "");
+    bm.audio_filename = text("AudioFilename", "");
+    bm.preview_time = num("PreviewTime", -1.0) as i32;
+    bm.mode = num("Mode", 0.0) as i32;
+    bm.hp = num("HPDrainRate", 5.0);
+    bm.cs = num("CircleSize", 5.0);
+    bm.od = num("OverallDifficulty", 5.0);
+    bm.ar = num("ApproachRate", bm.od);
+    bm.slider_multiplier = num("SliderMultiplier", 1.4);
+    bm.tick_rate = num("SliderTickRate", 1.0);
+    bm.stack_leniency = num("StackLeniency", 0.7);
+    // 同時刻なら赤線が先
+    bm.timing.sort_by(|a, b| a.time.total_cmp(&b.time).then(b.uninherited.cmp(&a.uninherited)));
+    if !bm.has_red() {
+        return bm;
+    }
+    for s in raw {
+        if let Some(mut o) = parse_object(s) {
+            if o.kind == Kind::Slider {
+                o.end_time = (o.time as f64 + bm.slider_duration(&o)).round_ties_even() as i32;
+            }
+            bm.objects.push(o);
+        }
+    }
+    bm.objects.sort_by_key(|o| o.time);
+    bm
+}
+
+fn float(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_timing(s: &str) -> Option<TimingPoint> {
+    let f: Vec<&str> = s.split(',').map(str::trim).collect();
+    let (time, beat) = (float(f.first()?)?, float(f.get(1)?)?);
+    let red = f.get(6).is_none_or(|v| *v == "1");
+    if beat == 0.0 || (red && beat < 0.0) {
+        return None;
+    }
+    let int = |i: usize, d: i32| f.get(i).map_or(Some(d), |v| v.parse().ok());
+    Some(TimingPoint {
+        time,
+        beat_length: beat,
+        meter: int(2, 4)?,
+        sample_set: int(3, 1)?,
+        volume: int(5, 100)?,
+        uninherited: red,
+        kiai: int(7, 0)? & 1 == 1,
+    })
+}
+
+fn parse_object(s: &str) -> Option<HitObject> {
+    let f: Vec<&str> = s.split(',').collect();
+    let t: i32 = f.get(3)?.trim().parse().ok()?;
+    let mut o = HitObject::circle(float(f[2])? as i32, float(f[0])? as i32, float(f[1])? as i32);
+    o.new_combo = t & 4 != 0;
+    o.hitsound = f.get(4)?.trim().parse().ok()?;
+    if t & 1 != 0 {
+        return Some(o);
+    }
+    if t & 8 != 0 {
+        o.kind = Kind::Spinner;
+        o.end_time = float(f.get(5)?)? as i32;
+        return Some(o);
+    }
+    if t & 2 == 0 {
+        return None;
+    }
+    let mut parts = f.get(5)?.split('|');
+    o.kind = Kind::Slider;
+    o.curve = parts.next()?.chars().next()?;
+    for p in parts.filter(|p| p.contains(':')) {
+        let (x, y) = p.split_once(':')?;
+        o.points.push((float(x)? as i32, float(y.split(':').next()?)? as i32));
+    }
+    o.slides = f.get(6)?.trim().parse().ok()?;
+    o.length = f.get(7).map_or(Some(0.0), |v| float(v))?;
+    if let Some(e) = f.get(8).filter(|e| !e.is_empty()) {
+        o.edge_sounds = e.split('|').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+    }
+    (!o.points.is_empty() && o.length > 0.0 && o.slides >= 1).then_some(o)
+}
+
+// ---- スライダーの形 ---------------------------------------------------------
+
+pub fn dist(a: P, b: P) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// スライダーの通り道を約 step px 間隔の点列で返す。length で切る / 延長する。
+pub fn curve_path(o: &HitObject, step: f64) -> Vec<P> {
+    let mut pts = vec![(o.x as f64, o.y as f64)];
+    pts.extend(o.points.iter().map(|&(x, y)| (x as f64, y as f64)));
+    let mut raw = vec![];
+    if o.curve == 'P' && pts.len() == 3 {
+        raw = arc(pts[0], pts[1], pts[2]);
+    }
+    if raw.is_empty() {
+        match o.curve {
+            'B' | 'P' => {
+                let mut seg = vec![pts[0]];
+                for w in pts.windows(2) {
+                    if w[0] == w[1] && seg.len() > 1 {
+                        raw.extend(bezier(&seg)); // 赤アンカー
+                        seg = vec![w[1]];
+                    } else if w[0] != w[1] {
+                        seg.push(w[1]);
+                    }
+                }
+                if seg.len() > 1 {
+                    raw.extend(bezier(&seg));
+                }
+            }
+            'C' => raw = catmull(&pts),
+            _ => raw = pts.clone(),
+        }
+    }
+    if raw.len() < 2 { vec![pts[0], pts[0]] } else { resample(&raw, o.length, step) }
+}
+
+fn bezier(p: &[P]) -> Vec<P> {
+    if p.len() == 2 {
+        return p.to_vec();
+    }
+    let n = (p.len() * 8).clamp(8, 64);
+    let mut q = p.to_vec();
+    (0..=n)
+        .map(|i| {
+            let t = i as f64 / n as f64;
+            q.copy_from_slice(p);
+            for k in (1..q.len()).rev() {
+                for j in 0..k {
+                    q[j] = (q[j].0 + (q[j + 1].0 - q[j].0) * t, q[j].1 + (q[j + 1].1 - q[j].1) * t);
+                }
+            }
+            q[0]
+        })
+        .collect()
+}
+
+fn catmull(p: &[P]) -> Vec<P> {
+    let mut out = vec![];
+    for i in 0..p.len() - 1 {
+        let (a, b, c, d) = (p[i.saturating_sub(1)], p[i], p[i + 1], p[(i + 2).min(p.len() - 1)]);
+        for k in 0..13 {
+            let t = k as f64 / 12.0;
+            let f = |a: f64, b: f64, c: f64, d: f64| {
+                0.5 * (2.0 * b
+                    + (c - a) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
+                    + (3.0 * b - a - 3.0 * c + d) * t * t * t)
+            };
+            out.push((f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1)));
+        }
+    }
+    out
+}
+
+fn arc(a: P, b: P, c: P) -> Vec<P> {
+    let d = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    if d.abs() < 1e-3 {
+        return vec![];
+    }
+    let sq = |p: P| p.0 * p.0 + p.1 * p.1;
+    let (sa, sb, sc) = (sq(a), sq(b), sq(c));
+    let ux = (sa * (b.1 - c.1) + sb * (c.1 - a.1) + sc * (a.1 - b.1)) / d;
+    let uy = (sa * (c.0 - b.0) + sb * (a.0 - c.0) + sc * (b.0 - a.0)) / d;
+    let r = dist(a, (ux, uy));
+    let ang = |p: P| (p.1 - uy).atan2(p.0 - ux);
+    let (t0, tb, t1) = (ang(a), ang(b), ang(c));
+    let ccw = (tb - t0).rem_euclid(TAU) < (t1 - t0).rem_euclid(TAU);
+    let sweep = if ccw { (t1 - t0).rem_euclid(TAU) } else { -(t0 - t1).rem_euclid(TAU) };
+    let n = ((sweep.abs() * r / 6.0) as usize).max(8);
+    (0..=n)
+        .map(|i| {
+            let t = t0 + sweep * i as f64 / n as f64;
+            (ux + r * t.cos(), uy + r * t.sin())
+        })
+        .collect()
+}
+
+fn resample(p: &[P], length: f64, step: f64) -> Vec<P> {
+    let n = ((length / step).ceil() as usize).max(1);
+    let mark = |k: usize| length * (k + 1) as f64 / n as f64;
+    let (mut out, mut done, mut k) = (vec![p[0]], 0.0, 0);
+    let (mut a, mut dir) = (p[0], (1.0, 0.0));
+    for &b in &p[1..] {
+        let d = dist(a, b);
+        if d < 1e-9 {
+            continue;
+        }
+        dir = ((b.0 - a.0) / d, (b.1 - a.1) / d);
+        while k < n && mark(k) <= done + d {
+            let u = mark(k) - done;
+            out.push((a.0 + dir.0 * u, a.1 + dir.1 * u));
+            k += 1;
+        }
+        done += d;
+        a = b;
+    }
+    while k < n {
+        // 制御点より長い分は直進
+        let u = mark(k) - done;
+        out.push((a.0 + dir.0 * u, a.1 + dir.1 * u));
+        k += 1;
+    }
+    out
+}
+
+/// 画面からはみ出したノーツを内側へ寄せる。大きすぎるスライダーは縮めず、寄せるだけ。
+pub fn fit_inside(o: &mut HitObject) {
+    let p = if o.kind == Kind::Slider { curve_path(o, 4.0) } else { vec![(o.x as f64, o.y as f64)] };
+    let shift = |v: &mut dyn Iterator<Item = f64>, size: f64| {
+        let (lo, hi) = v.fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
+        if lo < 0.0 {
+            (-lo).ceil() as i32
+        } else if hi > size {
+            -(hi - size).ceil() as i32
+        } else {
+            0
+        }
+    };
+    let (dx, dy) =
+        (shift(&mut p.iter().map(|q| q.0), WIDTH), shift(&mut p.iter().map(|q| q.1), HEIGHT));
+    o.x += dx;
+    o.y += dy;
+    for q in &mut o.points {
+        *q = (q.0 + dx, q.1 + dy);
+    }
+}
+
+// ---- .osz -------------------------------------------------------------------
+
+pub fn safe_name(s: &str) -> String {
+    let s: String =
+        oneline(s).chars().map(|c| if c < ' ' || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let s: String = s.trim_matches([' ', '.']).chars().take(80).collect();
+    if s.is_empty() { "untitled".into() } else { s }
+}
+
+/// maps と、zip 内の名前 → 中身 の組から .osz を作る。
+pub fn write_osz(path: &Path, maps: &[Beatmap], files: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut z = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(path)?));
+    let pack = zip::write::SimpleFileOptions::default();
+    let store = pack.compression_method(zip::CompressionMethod::Stored); // 音声は縮まないのでそのまま
+    for (name, data) in files {
+        z.start_file(name.as_str(), store)?;
+        z.write_all(data)?;
+    }
+    for m in maps {
+        // 中のファイル名は、文字化けしないよう英数字だけにする
+        let name =
+            format!("{} - {} ({}) [{}]", ascii(&m.artist), ascii(&m.title), ascii(&m.creator), ascii(&m.version));
+        z.start_file(safe_name(&name) + ".osu", pack)?;
+        z.write_all(m.dumps().as_bytes())?;
+    }
+    z.finish()?.flush()?;
+    Ok(path.to_path_buf())
+}
+
+pub fn read_osz(path: &Path) -> Result<Vec<Beatmap>> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path)?).context("zip として開けません")?;
+    let mut out = vec![];
+    for i in 0..z.len() {
+        let mut f = z.by_index(i)?;
+        if f.name()?.to_lowercase().ends_with(".osu") {
+            let mut raw = vec![];
+            f.by_ref().take(50 << 20).read_to_end(&mut raw)?;
+            out.push(parse(&String::from_utf8_lossy(&raw)));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Beatmap {
+        let mut s = HitObject::circle(1000, 100, 100);
+        s.kind = Kind::Slider;
+        s.new_combo = true;
+        s.curve = 'P';
+        s.points = vec![(150, 60), (200, 100)];
+        s.slides = 2;
+        s.length = 70.0;
+        s.edge_sounds = vec![0, 8, 4];
+        let mut m = Beatmap { title: "夜の歌 Night".into(), ..Default::default() };
+        m.timing = vec![TimingPoint::red(20.125, 333.333333333, 4)];
+        m.timing.push(TimingPoint { beat_length: -50.0, uninherited: false, ..TimingPoint::red(900.0, 1.0, 4) });
+        m.objects = vec![HitObject::circle(500, 10, 20), s];
+        m.objects[1].end_time = (1000.0 + m.slider_duration(&m.objects[1])).round() as i32;
+        m
+    }
+
+    #[test]
+    fn round_trip() {
+        let m = sample();
+        let back = parse(&m.dumps());
+        assert_eq!(back.objects, m.objects);
+        assert_eq!(back.timing, m.timing);
+        assert_eq!(back.title, "夜の歌 Night");
+        assert!(m.dumps().contains("Title:Night\n"));
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(num(4.0), "4");
+        assert_eq!(num(-50.0), "-50");
+        assert_eq!(num(333.3333333333333), "333.333333333");
+        assert_eq!(num(0.1 + 0.2), "0.3");
+        assert_eq!(num(123456.0), "123456");
+    }
+
+    #[test]
+    fn broken_lines_are_skipped() {
+        let m = parse("[TimingPoints]\n0,500,4\nx,y\n10,NaN\n[HitObjects]\n1,2,3\n5,6,700,1,0\n1,1,9,2,0,B|x,1,0\n");
+        assert_eq!((m.timing.len(), m.objects.len()), (1, 1));
+        assert!(parse("").timing.is_empty());
+    }
+
+    #[test]
+    fn path_has_the_right_length() {
+        for (c, pts) in [('L', vec![(200, 100)]), ('P', vec![(150, 60), (200, 100)]), ('B', vec![(150, 0), (150, 0), (200, 99)])] {
+            let mut o = HitObject::circle(0, 100, 100);
+            (o.kind, o.curve, o.points, o.length) = (Kind::Slider, c, pts, 90.0);
+            let p = curve_path(&o, 2.0);
+            let len: f64 = p.windows(2).map(|w| dist(w[0], w[1])).sum();
+            assert!((len - 90.0).abs() < 2.0, "{c} {len}");
+        }
+    }
+
+    #[test]
+    fn stays_inside() {
+        let mut o = HitObject::circle(0, 500, -7);
+        (o.kind, o.curve, o.points, o.length) = (Kind::Slider, 'L', vec![(560, -7)], 60.0);
+        fit_inside(&mut o);
+        assert!(curve_path(&o, 4.0).iter().all(|p| (0.0..=512.0).contains(&p.0) && (0.0..=384.0).contains(&p.1)));
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(safe_name("a/b:c?. "), "a_b_c_");
+        assert_eq!(safe_name("..."), "untitled");
+    }
+}
