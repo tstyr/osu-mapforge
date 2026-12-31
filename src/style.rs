@@ -2,6 +2,7 @@
 //!
 //! 保存先の .npz は元の譜面の形そのものを含むので、再配布しないこと。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -259,9 +260,7 @@ pub fn collect(paths: &[PathBuf], limit: usize, log: &dyn Fn(&str)) -> Vec<Beatm
             // リンクはたどらない（輪になっていると終わらない）
             match e.file_type() {
                 Ok(t) if t.is_dir() => walk(&e.path(), out),
-                Ok(t) if t.is_file() && matches!(ext(&e.path()).as_str(), "osz" | "osu") => {
-                    out.push(e.path())
-                }
+                Ok(t) if t.is_file() && is_map(&e.path()) => out.push(e.path()),
                 _ => {}
             }
         }
@@ -288,6 +287,19 @@ pub fn collect(paths: &[PathBuf], limit: usize, log: &dyn Fn(&str)) -> Vec<Beatm
     }
     out.retain(|b| b.mode == 0 && b.has_red() && !b.objects.is_empty());
     out
+}
+
+fn is_map(p: &Path) -> bool {
+    match ext(p).as_str() {
+        "osz" | "osu" => true,
+        // osu! lazer は、中身のハッシュを名前にして拡張子なしで置いている
+        "" => {
+            let mut head = vec![];
+            let n = std::fs::File::open(p).and_then(|f| f.take(24).read_to_end(&mut head));
+            n.is_ok() && String::from_utf8_lossy(&head).contains("osu file format")
+        }
+        _ => false,
+    }
 }
 
 fn ext(p: &Path) -> String {

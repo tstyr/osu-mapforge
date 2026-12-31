@@ -37,8 +37,8 @@ mapforge make 曲.mp3 --bpm 174 --offset 1234
 
 手本は他の人の譜面の形を含むため、配布物には入っていません。無くても B は動きますが、配置はルールで補います。
 
-- 画面の「増やす」から `.osz` / `.osu` を選ぶ。osu! (stable) が入っていれば「osu! の譜面から覚える」1つで済みます
-- コマンドなら `mapforge learn`（osu! の Songs から）、または `mapforge learn "C:\...\好きな譜面" --name mystyle`
+- 画面の「増やす」から `.osz` / `.osu` を選ぶ。osu! (stable / lazer) が入っていれば「osu! の譜面から覚える」1つで済みます
+- コマンドなら `mapforge learn`（入っている osu! の譜面から）、または `mapforge learn "C:\...\好きな譜面" --name mystyle`
 
 ### AIを使えるようにする（C）
 

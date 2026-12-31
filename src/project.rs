@@ -10,18 +10,19 @@ use crate::ai::{self, Device, Job, Model};
 use crate::generate::{self, Engine, Hints, Made, Options, Song, splice};
 use crate::osufile::{Beatmap, pack_osz, safe_name};
 
+#[derive(Clone)]
 pub struct Project {
     pub song: Song,
     /// .osz に入れる音源の名前と中身
-    pub audio: (String, Vec<u8>),
+    pub audio: Arc<(String, Vec<u8>)>,
     /// AIに聴かせる音
-    listen: Vec<f32>,
+    listen: Arc<Vec<f32>>,
 }
 
 impl Project {
     pub fn open(path: &Path, hints: Hints) -> Result<Self> {
         let (song, a) = Song::load(path, hints)?;
-        Ok(Self { song, audio: a.for_osu(path)?, listen: ai::listen_track(&a) })
+        Ok(Self { song, audio: Arc::new(a.for_osu(path)?), listen: Arc::new(ai::listen_track(&a)) })
     }
 
     /// (ファイル名, 中身)。同じ名前の難易度には番号を付けて区別する。

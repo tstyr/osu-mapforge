@@ -307,7 +307,7 @@ pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
         title: song.title.clone(),
         artist: song.artist.clone(),
         creator: opt.creator.clone(),
-        version: format!("{}{}", if opt.engine == Engine::Ai { "AI " } else { "" }, level_name(stars)),
+        version: level_name(stars).into(),
         tags: format!("mapforge auto-generated {how}"),
         ar: lookup1(&AR, stars),
         od: lookup1(&OD, stars),

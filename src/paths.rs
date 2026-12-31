@@ -26,6 +26,9 @@ pub fn home() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("mapforge")
 }
 
+/// osu! に入っている譜面から作る手本の名前
+pub const FROM_OSU: &str = "osu!の譜面";
+
 pub fn styles() -> PathBuf {
     home().join("styles")
 }
@@ -37,7 +40,9 @@ pub fn style_file(name: &str) -> PathBuf {
 /// 名前かパスから手本を探す。標準の手本をまだ作っていないときは None（配置をルールで補う）。
 pub fn find_style(name: &str) -> Result<Option<PathBuf>> {
     let name = if name.is_empty() { "default" } else { name };
-    for p in [style_file(name), PathBuf::from(name)] {
+    // 標準の手本がなければ、osu! の譜面から覚えたものを使う
+    let spare = if name == "default" { FROM_OSU } else { name };
+    for p in [style_file(name), style_file(spare), PathBuf::from(name)] {
         if p.is_file() {
             return Ok(Some(p));
         }
@@ -48,8 +53,9 @@ pub fn find_style(name: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// PCに入っている osu! の譜面フォルダ。
-pub fn osu_songs() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("osu!").join("Songs");
-    d.is_dir().then_some(d)
+/// PCに入っている osu! の譜面の置き場所（stable の Songs と、lazer の files）。
+pub fn osu_songs() -> Vec<PathBuf> {
+    let at = |key: &str, rest: &str| std::env::var_os(key).map(|d| PathBuf::from(d).join(rest));
+    let all = [at("LOCALAPPDATA", "osu!/Songs"), at("APPDATA", "osu/files")];
+    all.into_iter().flatten().filter(|d| d.is_dir()).collect()
 }

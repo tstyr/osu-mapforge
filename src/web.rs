@@ -7,7 +7,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as Url, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -179,7 +179,7 @@ async fn status() -> Json<Value> {
         "ai": ai::setup::ready(),
         "gpu": ai::gpu::best(&gpus).map(|g| &g.name),
         "styles": style_names(),
-        "songs": paths::osu_songs().is_some(),
+        "songs": !paths::osu_songs().is_empty(),
     }))
 }
 
@@ -394,7 +394,8 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
     app.start(move |maker, tell| {
         let style = if engine == Engine::Style { load_style(&q.style)? } else { None };
         let opt = Options { engine, style, seed: fastrand::u64(..1 << 40), density, ..Default::default() };
-        let p = s.project.read().unwrap();
+        // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
+        let p = s.project.read().unwrap().clone();
         let mut out = vec![];
         for (i, x) in stars.iter().enumerate() {
             let head = format!("★{x} を作っています（{}/{}）", i + 1, stars.len());
@@ -429,7 +430,8 @@ async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>)
         let (old, mut opt) =
             s.maps.lock().unwrap().get(q.index).cloned().context("先に譜面を作ってください")?;
         opt.seed = fastrand::u64(..1 << 40);
-        let new = maker.redo(&s.project.read().unwrap(), &old, &opt, (q.start as i32, q.end as i32), tell)?;
+        let p = s.project.read().unwrap().clone();
+        let new = maker.redo(&p, &old, &opt, (q.start as i32, q.end as i32), tell)?;
         let view = map_json(&new)?;
         if let Some(m) = s.maps.lock().unwrap().get_mut(q.index) {
             m.0 = new;
@@ -524,11 +526,8 @@ async fn learn(State(app): Shared, mut form: Multipart) -> Reply {
 
 async fn learn_songs(State(app): Shared) -> Reply {
     app.start(|_, tell| {
-        let Some(dir) = paths::osu_songs() else {
-            bail!("osu! の Songs フォルダが見つかりません")
-        };
-        let made = learn_from(&[dir], "default", tell)?;
-        Ok(json!({ "name": "default", "maps": made.maps(), "styles": style_names() }))
+        let made = learn_from(&paths::osu_songs(), paths::FROM_OSU, tell)?;
+        Ok(json!({ "name": paths::FROM_OSU, "maps": made.maps(), "styles": style_names() }))
     })
 }
 

@@ -22,8 +22,12 @@ const LAYERS: usize = 12;
 /// そこで長さを固定したものを段階ごとに用意し、窓に合う最小のものを使う。
 const SIZES: [(usize, usize); 3] = [(512, 640), (1024, 1280), (MAX_TOKENS, MAX_TOKENS)];
 
-/// `Model::probe` の正しい答え（CPU で計算）
-const EXPECT: [f32; 10] = [-2.96, 2.25, 3.60, 1.58, 3.12, -2.40, 0.68, 2.13, 1.47, 2.14];
+/// 各段階を使う長さと、`Model::probe` の正しい答え（CPU で計算）
+const PROBES: [(usize, [f32; 10]); SIZES.len()] = [
+    (100, [-2.96, 2.25, 3.60, 1.58, 3.12, -2.40, 0.68, 2.13, 1.47, 2.14]),
+    (900, [-3.16, 2.81, 2.95, 3.64, 2.20, -3.38, 2.87, 2.19, 3.67, 3.84]),
+    (1500, [-2.63, 1.97, 4.19, 3.07, 3.71, -1.79, -0.96, 2.91, 2.83, 4.10]),
+];
 
 /// どこで動かすか
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -182,7 +186,7 @@ impl Model {
             log("CPUで動かします（GPUより数倍遅くなります）");
             return Self::load(dir, None);
         };
-        match Self::load(dir, Some(g.clone())).and_then(Self::checked) {
+        match Self::load(dir, Some(g.clone())).and_then(|mut m| m.self_test(1).map(|_| m)) {
             Ok(m) => {
                 log(&format!("GPUで動かします: {}", g.name));
                 Ok(m)
@@ -218,24 +222,31 @@ impl Model {
 
     /// 決まった入力の答えを、CPU で出しておいた値と比べる。GPU やドライバによっては、
     /// エラーを出さずに間違った値を返すことがあるので、譜面を作り始める前に見つける。
-    fn checked(mut self) -> Result<Self> {
-        let got = self.probe()?;
-        let off = got.iter().zip(&EXPECT).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        // NaN のときも通さない
-        if got.iter().any(|v| v.is_nan()) || off > 1.0 {
-            bail!("計算結果が正しくありません（ずれ {off:.1}）。ドライバを更新すると直ることがあります");
+    /// sizes は確かめる段階の数。戻り値は最大のずれ。
+    pub fn self_test(&mut self, sizes: usize) -> Result<f32> {
+        let mut worst = 0f32;
+        for (n, want) in PROBES.iter().take(sizes) {
+            for (a, b) in self.probe(*n)?.iter().zip(want) {
+                // NaN のときも通さない
+                if !((a - b).abs() <= 1.0) {
+                    bail!(
+                        "計算結果が正しくありません（{a:.2}、正しくは {b:.2}）。ドライバを更新すると直ることがあります"
+                    );
+                }
+                worst = worst.max((a - b).abs());
+            }
         }
-        Ok(self)
+        Ok(worst)
     }
 
-    /// 一定間隔の打音を聴かせ、まとめ読みと1語読みの後の得点をいくつか抜き出す（平均との差）。
-    fn probe(&mut self) -> Result<Vec<f32>> {
+    /// 一定間隔の打音と n 語を与え、まとめ読みと1語読みの後の得点をいくつか抜き出す（平均との差）。
+    fn probe(&mut self, n: usize) -> Result<Vec<f32>> {
         let click = |i: usize| if i % 8000 < 400 { ((i % 40) as f32 / 20.0 - 1.0) * 0.8 } else { 0.0 };
         self.listen(&(0..WINDOW).map(click).collect::<Vec<_>>())?;
-        let ids: Vec<i64> = (0..100).map(|i| i * 37 % 4000 + 5).collect();
-        let d = self.decoder(ids.len())?;
+        let ids: Vec<i64> = (0..n as i64).map(|i| i * 37 % 4000 + 5).collect();
+        let d = self.decoder(n)?;
         let mut out = vec![];
-        for l in [d.read(&ids, 0)?, d.read(&[1234], ids.len())?] {
+        for l in [d.read(&ids, 0)?, d.read(&[1234], n)?] {
             let mean = l.iter().sum::<f32>() / l.len() as f32;
             out.extend(l.iter().skip(7).step_by(1000).map(|v| v - mean));
         }
@@ -262,12 +273,16 @@ impl Model {
         // CPU では大きさで速さが変わらないので、いちばん大きいもの1つで済ませる
         let fits = |i: &usize| self.gpu.is_some() && n <= SIZES[*i].0;
         let i = (0..SIZES.len()).find(fits).unwrap_or(SIZES.len() - 1);
-        let d = &mut self.decoders[i];
-        if d.is_none() {
-            let made = Decoder::new(&self.dir, self.gpu.as_ref(), &self.cross, SIZES[i]);
-            *d = Some(made.context("モデルを置くメモリを確保できません")?);
+        if self.decoders[i].is_none() {
+            let new = || Decoder::new(&self.dir, self.gpu.as_ref(), &self.cross, SIZES[i]);
+            let made = new().or_else(|_| {
+                // メモリが足りないのかもしれない。ほかの段階を片付けてもう一度
+                self.decoders = Default::default();
+                new()
+            });
+            self.decoders[i] = Some(made.context("モデルを置くメモリを確保できません")?);
         }
-        Ok(d.as_mut().unwrap())
+        Ok(self.decoders[i].as_mut().unwrap())
     }
 
     fn listen(&mut self, x: &[f32]) -> Result<()> {
@@ -320,16 +335,34 @@ mod tests {
     /// モデルを入れてある PC でだけ動く。GPU があればそちらも確かめる。EXPECT を作り直すときは表示された値を写す。
     #[test]
     fn gives_the_expected_answer() {
+        let dir = super::super::setup::dir();
         if !super::super::setup::ready() {
             return;
         }
-        let mut m = Model::load(&super::super::setup::dir(), None).unwrap();
-        println!("{:.2?}", m.probe().unwrap());
-        m.checked().unwrap();
-        if let Some(g) = gpu::best(&gpu::list()) {
-            let mut m = Model::load(&super::super::setup::dir(), Some(g.clone())).unwrap();
-            println!("{:.2?} {}", m.probe().unwrap(), g.name);
-            m.checked().unwrap();
+        let mut m = Model::load(&dir, None).unwrap();
+        for (n, _) in PROBES {
+            println!("{n} {:.2?}", m.probe(n).unwrap());
         }
+        println!("CPU のずれ {}", m.self_test(9).unwrap());
+        let all = gpu::list();
+        let Some(g) = gpu::best(&all) else { return };
+        let mut m = Model::load(&dir, Some(g.clone())).unwrap();
+        println!("{} のずれ {}", g.name, m.self_test(9).unwrap());
+
+        // 1語ずつ進めて段階の境目まで来たときの得点は、次の段階でまとめて読んだ得点と同じはず
+        let ids: Vec<i64> = (0..700).map(|i| i * 37 % 1000 + 1500).collect();
+        let (mut n, mut seen) = (500, vec![]);
+        let rules = Rules { first: true, last: true };
+        m.write(&[], &ids[..n], rules, |l| {
+            seen.push(l.to_vec());
+            n += 1;
+            if n < 650 { ids[n - 1] } else { crate::ai::tokens::EOS }
+        })
+        .unwrap();
+        let small = SIZES[0].1;
+        let whole = m.decoder(small).unwrap().read(&ids[..small], 0).unwrap();
+        let off = seen[small - 500].iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("段階の境目での差 {off}");
+        assert!(seen.len() == 150 && off < 1.5, "{off}");
     }
 }

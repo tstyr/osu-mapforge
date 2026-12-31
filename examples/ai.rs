@@ -82,7 +82,29 @@ fn parity(device: Device, windows: usize) -> Result<()> {
     let mut z = Npz::read(std::fs::File::open(".local/golden/clip/ref.npz")?)?;
     let frames = z.take("frames")?.f32();
     let want = z.take("mel")?.f32();
+    let audio = mapforge::audio::decode(Path::new(".local/golden/clip/audio.wav"))?;
+    let mine = ai::listen_track(&audio);
+    let (mut off, mut sum) = (0f32, 0f64);
+    let all = decode::windows(mine.len(), None);
+    for (w, f) in all.iter().zip(frames.chunks(decode::WINDOW)) {
+        for (i, v) in f.iter().enumerate() {
+            let d = (mine.get(w.sample + i).copied().unwrap_or(0.0) - v).abs();
+            off = off.max(d);
+            sum += (d as f64).powi(2);
+        }
+    }
+    println!(
+        "音の入力: 窓 {}/{} 最大差 {off:.4} 平均差 {:.5}",
+        all.len(),
+        frames.len() / decode::WINDOW,
+        (sum / frames.len() as f64).sqrt()
+    );
     let mel = Mel::new(&std::fs::read(setup::dir().join("mel.bin"))?)?;
+    let ours = mel.run(&mine[..decode::WINDOW]);
+    println!(
+        "音の入力から作ったメルの最大差 {:.4}",
+        ours.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)
+    );
     let t = Instant::now();
     let got = mel.run(&frames[..decode::WINDOW]);
     let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);

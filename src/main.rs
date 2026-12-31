@@ -31,11 +31,12 @@ enum Cmd {
     },
     /// 曲から .osz を作る
     Make(Make),
-    /// 好きな譜面 (.osz / .osu / フォルダ) を手本にする。省略すると osu! の Songs フォルダを使う
+    /// 好きな譜面 (.osz / .osu / フォルダ) を手本にする。省略すると、入っている osu! の譜面を使う
     Learn {
         paths: Vec<PathBuf>,
-        #[arg(long, default_value = "default")]
-        name: String,
+        /// 手本の名前
+        #[arg(long)]
+        name: Option<String>,
     },
     /// AIを使えるようにする（約 0.9GB をダウンロード）
     AiSetup,
@@ -182,13 +183,19 @@ fn main() {
             Some(Cmd::Ui { port, no_open, on }) => web::serve(port, !no_open, on.device()),
             Some(Cmd::Make(a)) => make(a),
             Some(Cmd::Learn { mut paths, name }) => {
-                if paths.is_empty() {
-                    let songs = paths::osu_songs();
-                    paths.push(songs.ok_or_else(|| {
-                        anyhow::anyhow!("osu! の Songs フォルダが見つかりません。フォルダを指定してください")
-                    })?);
+                let given = !paths.is_empty();
+                if !given {
+                    paths = mapforge::paths::osu_songs();
+                    anyhow::ensure!(
+                        !paths.is_empty(),
+                        "osu! の譜面が見つかりません。フォルダを指定してください"
+                    );
                 }
-                let name = mapforge::osufile::safe_name(&name);
+                let name = match name {
+                    Some(n) => mapforge::osufile::safe_name(&n),
+                    None if given => anyhow::bail!("--name で手本の名前を付けてください"),
+                    None => mapforge::paths::FROM_OSU.into(),
+                };
                 let s = web::learn_from(&paths, &name, &say)?;
                 println!("{} 譜面 / {} ノーツを「{name}」として覚えました", s.maps(), s.len());
                 Ok(())
@@ -197,8 +204,10 @@ fn main() {
             Some(Cmd::AiTest { on }) => {
                 anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");
                 let mut m = ai::Model::open(&ai::setup::dir(), on.device(), &say)?;
+                let off = m.self_test(usize::MAX)?;
+                println!("計算は正しいです（正解とのずれ {off:.2}、1 まで許容）");
                 let speed = m.speed()?;
-                println!("正しく動いています。{} で 1秒に {speed:.0} 単語", m.device());
+                println!("{} で 1秒に {speed:.0} 単語", m.device());
                 println!("目安: 4分の曲の1譜面で 1万5千単語ほど");
                 Ok(())
             }

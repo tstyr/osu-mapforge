@@ -15,12 +15,21 @@ use anyhow::{Result, bail};
 use crate::analysis::FPS;
 use crate::audio::Audio;
 use crate::check;
-use crate::generate::{Made, Options, Song, set_breaks, timing_shell};
+use crate::generate::{Made, Options, Song, level_name, set_breaks, timing_shell};
 pub use model::{Device, Model};
 
 /// AIに渡す音（16kHz モノラル、最大音量を 1 にそろえる）。
+/// 元の実装は、折り返しを防がずただ直線でつないで 16kHz にした音を使っている。きれいに変換すると
+/// 高い音の見え方が変わってしまうので、同じ方法に合わせる。
 pub fn listen_track(audio: &Audio) -> Vec<f32> {
-    let mut x = audio.mono(decode::RATE);
+    let y = audio.mono(audio.rate);
+    let step = audio.rate as f64 / decode::RATE as f64;
+    let mut x: Vec<f32> = (0..)
+        .map(|k| k as f64 * step)
+        .map(|p| (p as usize, p.fract() as f32))
+        .take_while(|(i, f)| i + (*f > 0.0) as usize <= y.len().saturating_sub(1) && !y.is_empty())
+        .map(|(i, f)| if f > 0.0 { y[i] * (1.0 - f) + y[i + 1] * f } else { y[i] })
+        .collect();
     let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     if top > 0.0 {
         x.iter_mut().for_each(|v| *v /= top);
@@ -163,8 +172,13 @@ fn attempt(
         bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
     }
     set_breaks(&mut bm);
-    let issues = check::problems(&bm, song.features.duration * 1000.0);
-    Ok(Made { stars: check::stars(&bm)?, target: stars, beatmap: bm, issues, borrowed: 0.0, ask })
+    let mut issues = check::problems(&bm, song.features.duration * 1000.0);
+    let got = check::stars(&bm)?;
+    bm.version = format!("AI {}", level_name(got)); // 狙いどおりとは限らないので、結果で名付ける
+    if range.is_none() && (got - stars).abs() > 0.7 {
+        issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
+    }
+    Ok(Made { stars: got, target: stars, beatmap: bm, issues, borrowed: 0.0, ask })
 }
 
 #[cfg(test)]
