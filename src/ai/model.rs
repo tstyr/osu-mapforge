@@ -227,8 +227,7 @@ impl Model {
         let mut worst = 0f32;
         for (n, want) in PROBES.iter().take(sizes) {
             for (a, b) in self.probe(*n)?.iter().zip(want) {
-                // NaN のときも通さない
-                if !((a - b).abs() <= 1.0) {
+                if a.is_nan() || (a - b).abs() > 1.0 {
                     bail!(
                         "計算結果が正しくありません（{a:.2}、正しくは {b:.2}）。ドライバを更新すると直ることがあります"
                     );
