@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use anyhow::{Result, bail};
 
 use crate::ai::{self, Device, Job, Model};
-use crate::generate::{self, Engine, Hints, Made, Options, Song, splice};
-use crate::osufile::{Beatmap, pack_osz, safe_name};
+use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
+use crate::osufile::{Beatmap, TimingPoint, pack_osz, safe_name};
 
 #[derive(Clone)]
 pub struct Project {
@@ -63,7 +63,23 @@ impl Maker {
         self.model = None;
     }
 
-    fn model(&mut self, log: &dyn Fn(&str)) -> Result<&mut Model> {
+    /// AIに作らせる。GPUの計算が途中で失敗したら、CPUで最初からやり直す。
+    fn with_ai(&mut self, log: &dyn Fn(&str), run: impl Fn(&mut Model) -> Result<Made>) -> Result<Made> {
+        let m = self.model(self.device, log)?;
+        let e = match run(m) {
+            Err(e) if m.broken => e,
+            done => return done,
+        };
+        let on_gpu = m.on_gpu();
+        self.model = None; // 壊れたものを使い回さない
+        if !on_gpu || self.device != Device::Auto {
+            return Err(e);
+        }
+        log(&format!("GPUでの計算に失敗したので、CPUでやり直します（遅くなります）: {e:#}"));
+        run(self.model(Device::Cpu, log)?)
+    }
+
+    fn model(&mut self, device: Device, log: &dyn Fn(&str)) -> Result<&mut Model> {
         if self.model.is_none() {
             if !ai::setup::ready() {
                 bail!(
@@ -71,7 +87,7 @@ impl Maker {
                 );
             }
             log("AIを起動しています");
-            let mut m = Model::open(&ai::setup::dir(), self.device, log)?;
+            let mut m = Model::open(&ai::setup::dir(), device, log)?;
             m.stop = self.stop.clone();
             self.model = Some(m);
         }
@@ -83,7 +99,7 @@ impl Maker {
             bail!("中止しました");
         }
         if opt.engine == Engine::Ai {
-            return ai::make_map(self.model(log)?, &p.song, &p.listen, stars, opt, Job::Whole, log);
+            return self.with_ai(log, |m| ai::make_map(m, &p.song, &p.listen, stars, opt, Job::Whole, log));
         }
         generate::make_map(&p.song, stars, opt, log)
     }
@@ -97,12 +113,61 @@ impl Maker {
         (start, end): (i32, i32),
         log: &dyn Fn(&str),
     ) -> Result<Made> {
+        let beats = |t: &TimingPoint| (t.time, t.beat_length);
+        let now = red_lines(&p.song.tempo);
+        if !old.beatmap.timing.iter().filter(|t| t.uninherited).map(beats).eq(now.iter().map(beats)) {
+            bail!("拍を変えた後は、先に「譜面を作る」で全体を作り直してください");
+        }
         let new = if opt.engine == Engine::Ai {
-            let job = Job::Part { start, end, ask: old.ask };
-            ai::make_map(self.model(log)?, &p.song, &p.listen, old.target, opt, job, log)?
+            self.with_ai(log, |m| {
+                let job = Job::Part { start, end, ask: old.ask };
+                ai::make_map(m, &p.song, &p.listen, old.target, opt, job, log)
+            })?
         } else {
             generate::make_map(&p.song, old.target, opt, log)?
         };
         splice(&p.song, old, &new, start, end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    /// モデルと GPU がある PC でだけ動く。
+    #[test]
+    fn moves_to_the_cpu_when_the_gpu_fails() {
+        if !ai::setup::ready() || ai::gpu::list().is_empty() {
+            return;
+        }
+        let made = || Made {
+            beatmap: Beatmap::default(),
+            stars: 3.0,
+            target: 3.0,
+            issues: vec![],
+            borrowed: 0.0,
+            ask: 3.0,
+        };
+        let mut k = Maker::default();
+        let run = |m: &mut Model| {
+            if !m.on_gpu() {
+                return Ok(made());
+            }
+            m.broken = true;
+            Err(anyhow!("壊れた"))
+        };
+        assert!(k.with_ai(&|_| {}, run).is_ok());
+        assert!(!k.model.as_ref().unwrap().on_gpu());
+
+        // GPU のせいでない失敗（やめた、ノーツが無いなど）では、やり直さない
+        k.rest();
+        assert!(k.with_ai(&|_| {}, |_| Err(anyhow!("中止しました"))).is_err());
+        assert!(k.model.as_ref().unwrap().on_gpu());
+
+        // GPU を名指ししたときは、勝手に CPU へ移らない
+        let id = ai::gpu::best(&ai::gpu::list()).unwrap().id;
+        let mut k = Maker::new(Device::Gpu(id), Arc::default());
+        assert!(k.with_ai(&|_| {}, run).is_err() && k.model.is_none());
     }
 }

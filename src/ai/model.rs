@@ -1,7 +1,7 @@
 //! ONNX Runtime でモデルを動かす。GPU は DirectML、なければ CPU。
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -40,20 +40,27 @@ pub enum Device {
 
 static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 
-fn environment(dir: &Path) -> Result<ort::environment::Environment> {
+fn environment(dir: &Path, gpu: bool) -> Result<ort::environment::Environment> {
     let mut env = ENV.lock().unwrap();
     if env.is_none() {
         // Windows 付属の DirectML.dll は古い。先に自分の方を読み込んでおくと、そちらが使われる
         #[cfg(windows)]
-        // SAFETY: 絶対パスの DLL を読むだけ。以後ずっと使うので解放しない
-        unsafe {
-            use windows::Win32::System::LibraryLoader::LoadLibraryW;
-            let dll = std::path::absolute(dir.join("DirectML.dll"))?;
-            LoadLibraryW(&windows::core::HSTRING::from(dll.as_os_str()))
-                .context("DirectML.dll を読み込めません")?;
+        if gpu {
+            // SAFETY: 絶対パスの DLL を読むだけ。以後ずっと使うので解放しない
+            unsafe {
+                use windows::Win32::System::LibraryLoader::LoadLibraryW;
+                let dll = std::path::absolute(dir.join("DirectML.dll"))?;
+                LoadLibraryW(&windows::core::HSTRING::from(dll.as_os_str()))
+                    .context("DirectML.dll を読み込めません")?;
+            }
         }
         let made = ort::init_from(dir.join(super::setup::RUNTIME))
-            .map_err(|e| anyhow!("ONNX Runtime を読み込めません: {e}"))?
+            .map_err(|e| {
+                anyhow!(
+                    "onnxruntime.dll を読み込めません。Visual C++ 再頒布可能パッケージ \
+                     (https://aka.ms/vs/17/release/vc_redist.x64.exe) を入れると直ることがあります: {e}"
+                )
+            })?
             .with_telemetry(false)
             .build()?;
         *env = Some(made);
@@ -63,7 +70,7 @@ fn environment(dir: &Path) -> Result<ort::environment::Environment> {
 
 fn session(dir: &Path, file: &str, gpu: Option<&Gpu>, fixed: &[(&str, usize)]) -> Result<Session> {
     let bad = |e: ort::Error<_>| anyhow!("{e}");
-    let mut b = Session::builder(&environment(dir)?)?
+    let mut b = Session::builder(&environment(dir, gpu.is_some())?)?
         .with_log_level(ort::logging::LogLevel::Error)
         .map_err(bad)?
         .with_parallel_execution(false)
@@ -160,8 +167,10 @@ impl Decoder {
 }
 
 pub struct Model {
-    /// 立てると、次の窓に進む前にやめる
+    /// 立てると、途中でもやめる
     pub stop: Arc<AtomicBool>,
+    /// 動かしている最中に計算が失敗した。作り直すまで使わない方がよい
+    pub broken: bool,
     dir: std::path::PathBuf,
     gpu: Option<Gpu>,
     mel: Mel,
@@ -169,6 +178,10 @@ pub struct Model {
     cross: Vec<Tensor<f16>>,
     /// SIZES の各段階。必要になったときに作る
     decoders: [Option<Decoder>; SIZES.len()],
+    /// 答え合わせが済んだ段階
+    checked: [bool; SIZES.len()],
+    /// メモリが足りなかったことがある。以後は1段階だけを置く
+    tight: bool,
 }
 
 impl Model {
@@ -210,12 +223,15 @@ impl Model {
         }
         let m = Self {
             stop: Arc::default(),
+            broken: false,
             dir: dir.to_path_buf(),
             gpu,
             mel,
             encoder: (s, io),
             cross,
             decoders: Default::default(),
+            checked: Default::default(),
+            tight: false,
         };
         Ok(m)
     }
@@ -224,17 +240,21 @@ impl Model {
     /// エラーを出さずに間違った値を返すことがあるので、譜面を作り始める前に見つける。
     /// sizes は確かめる段階の数。戻り値は最大のずれ。
     pub fn self_test(&mut self, sizes: usize) -> Result<f32> {
+        (0..sizes.min(SIZES.len())).try_fold(0f32, |worst, i| Ok(worst.max(self.check(i)?)))
+    }
+
+    fn check(&mut self, i: usize) -> Result<f32> {
+        let (n, want) = PROBES[i];
         let mut worst = 0f32;
-        for (n, want) in PROBES.iter().take(sizes) {
-            for (a, b) in self.probe(*n)?.iter().zip(want) {
-                if a.is_nan() || (a - b).abs() > 1.0 {
-                    bail!(
-                        "計算結果が正しくありません（{a:.2}、正しくは {b:.2}）。ドライバを更新すると直ることがあります"
-                    );
-                }
-                worst = worst.max((a - b).abs());
+        for (a, b) in self.probe(n)?.iter().zip(want) {
+            if a.is_nan() || (a - b).abs() > 1.0 {
+                bail!(
+                    "計算結果が正しくありません（{a:.2}、正しくは {b:.2}）。ドライバを更新すると直ることがあります"
+                );
             }
+            worst = worst.max((a - b).abs());
         }
+        self.checked[i] = true;
         Ok(worst)
     }
 
@@ -263,19 +283,35 @@ impl Model {
         Ok(199.0 / t.elapsed().as_secs_f64())
     }
 
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     pub fn device(&self) -> &str {
         self.gpu.as_ref().map_or("CPU", |g| &g.name)
     }
 
-    /// 長さ n まで扱える最小の Decoder。
-    fn decoder(&mut self, n: usize) -> Result<&mut Decoder> {
+    /// 長さ n に使う段階。
+    fn size_for(&self, n: usize) -> usize {
         // CPU では大きさで速さが変わらないので、いちばん大きいもの1つで済ませる
         let fits = |i: &usize| self.gpu.is_some() && n <= SIZES[*i].0;
         let i = (0..SIZES.len()).find(fits).unwrap_or(SIZES.len() - 1);
+        // メモリが足りないときは、窓のたびに作り直さないよう、もうある大きいものを使う
+        let had = (i..SIZES.len()).find(|j| self.tight && self.decoders[*j].is_some());
+        had.unwrap_or(i)
+    }
+
+    /// 長さ n まで扱える最小の Decoder。
+    fn decoder(&mut self, n: usize) -> Result<&mut Decoder> {
+        let i = self.size_for(n);
         if self.decoders[i].is_none() {
+            if self.tight {
+                self.decoders = Default::default();
+            }
             let new = || Decoder::new(&self.dir, self.gpu.as_ref(), &self.cross, SIZES[i]);
             let made = new().or_else(|_| {
                 // メモリが足りないのかもしれない。ほかの段階を片付けてもう一度
+                self.tight = true;
                 self.decoders = Default::default();
                 new()
             });
@@ -292,8 +328,34 @@ impl Model {
         Ok(())
     }
 
+    /// 音 x を聴いた状態で、長さ n に使う Decoder を返す。heard は、もう x を聴かせてあるか。
+    /// 初めて使う段階は、先に答え合わせをする。
+    fn ready(&mut self, n: usize, x: &[f32], mut heard: bool) -> Result<&mut Decoder> {
+        let i = self.size_for(n);
+        if self.on_gpu() && !self.checked[i] {
+            self.check(i)?;
+            heard = false; // 答え合わせでは別の音を聴かせている
+        }
+        if !heard {
+            self.listen(x)?;
+        }
+        self.decoder(n)
+    }
+
     /// 1つの窓の続きを書く。pick は得点から次の単語を選ぶ。
     pub fn write(
+        &mut self,
+        audio: &[f32],
+        prompt: &[i64],
+        rules: Rules,
+        pick: impl FnMut(&mut [f32]) -> i64,
+    ) -> Result<Vec<i64>> {
+        let got = self.write_on(audio, prompt, rules, pick);
+        self.broken |= got.is_err() && !self.stop.load(Relaxed);
+        got
+    }
+
+    fn write_on(
         &mut self,
         audio: &[f32],
         prompt: &[i64],
@@ -302,13 +364,16 @@ impl Model {
     ) -> Result<Vec<i64>> {
         let mut x = audio[..audio.len().min(WINDOW)].to_vec();
         x.resize(WINDOW, 0.0);
-        self.listen(&x)?;
+        let stop = self.stop.clone();
         let mut all = prompt.to_vec();
-        let mut d = self.decoder(all.len())?;
+        let mut d = self.ready(all.len(), &x, false)?;
         let mut logits = d.read(&all, 0)?;
         while all.len() < MAX_TOKENS {
-            if logits[0].is_nan() {
-                bail!("{} の計算が途中で壊れました。--cpu を付けると動くことがあります", self.device());
+            if stop.load(Relaxed) {
+                bail!("中止しました");
+            }
+            if logits.iter().any(|v| v.is_nan()) {
+                bail!("{} の計算が途中で壊れました", self.device());
             }
             let t = pick(&mut logits);
             all.push(t);
@@ -319,7 +384,7 @@ impl Model {
                 d.read(&[t], all.len() - 1)?
             } else {
                 // 入りきらなくなったので、1つ大きいもので最初から読み直す
-                d = self.decoder(all.len())?;
+                d = self.ready(all.len(), &x, true)?;
                 d.read(&all, 0)?
             };
         }
@@ -363,5 +428,11 @@ mod tests {
         let off = seen[small - 500].iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         println!("段階の境目での差 {off}");
         assert!(seen.len() == 150 && off < 1.5, "{off}");
+
+        // メモリが足りないとき: 大きい段階を1つだけ置き、短い窓にも使い回して、答えも変わらない
+        (m.tight, m.decoders) = (true, Default::default());
+        m.check(2).unwrap();
+        m.check(0).unwrap();
+        assert_eq!(m.decoders.each_ref().map(Option::is_some), [false, false, true]);
     }
 }

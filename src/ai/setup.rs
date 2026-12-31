@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use half::f16;
@@ -87,8 +89,13 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|v| format!("{v:02x}")).collect()
 }
 
+fn go_on(stop: &AtomicBool) -> Result<()> {
+    ensure!(!stop.load(Relaxed), "中止しました。もう一度始めると、続きから進みます");
+    Ok(())
+}
+
 /// 途中で止めても、もう一度呼べば続きから進む。
-pub fn setup(log: &dyn Fn(&str)) -> Result<()> {
+pub fn setup(stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
     if ready() {
         log("AIはもう使えます");
         return Ok(());
@@ -103,13 +110,17 @@ pub fn setup(log: &dyn Fn(&str)) -> Result<()> {
     ensure!(lock.try_lock().is_ok(), "AIの準備は、ほかの mapforge で進行中です");
 
     let wheel = dir.join("runtime.zip");
-    if !FROM_WHEEL.iter().all(|f| dir.join(f.1).is_file()) {
-        download(&WHEEL, &wheel, "実行環境", log)?;
+    // どの版から取り出したかを残し、版が変わったら入れ替える
+    let from = dir.join("runtime");
+    let same = fs::read_to_string(&from).is_ok_and(|s| s == WHEEL.sha256);
+    if !same || !FROM_WHEEL.iter().all(|f| dir.join(f.1).is_file()) {
+        download(&WHEEL, &wheel, "実行環境", stop, log)?;
         let mut z = zip::ZipArchive::new(File::open(&wheel)?)?;
         for (from, to) in FROM_WHEEL {
             write_then_rename(&dir.join(to), |w| Ok(std::io::copy(&mut z.by_name(from)?, w).map(|_| ())?))?;
         }
         drop(z);
+        fs::write(&from, WHEEL.sha256)?;
         fs::remove_file(&wheel)?;
     }
     for (name, bytes) in GRAPHS {
@@ -120,9 +131,10 @@ pub fn setup(log: &dyn Fn(&str)) -> Result<()> {
     let missing: Vec<_> = targets.iter().filter(|(n, t)| !good(n, t)).collect();
     if !missing.is_empty() {
         let raw = dir.join("model.safetensors");
-        download(&WEIGHTS, &raw, "モデル", log)?;
+        download(&WEIGHTS, &raw, "モデル", stop, log)?;
         log("モデルを変換しています");
         for (name, t) in missing {
+            go_on(stop)?;
             convert(&raw, &dir.join(name), t)?;
             ensure!(good(name, t), "{name} の変換結果が想定と違います");
         }
@@ -135,10 +147,15 @@ pub fn setup(log: &dyn Fn(&str)) -> Result<()> {
 
 fn write_then_rename(to: &Path, fill: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
     let tmp = to.with_extension("tmp");
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    fill(&mut w)?;
-    w.into_inner()?.sync_all()?;
-    Ok(fs::rename(&tmp, to)?)
+    let run = || -> Result<()> {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        fill(&mut w)?;
+        w.into_inner()?.sync_all()?;
+        Ok(fs::rename(&tmp, to)?)
+    };
+    run().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 fn hash(p: &Path) -> Result<String> {
@@ -151,7 +168,19 @@ fn hash(p: &Path) -> Result<String> {
     }
 }
 
-fn download(r: &Remote, to: &Path, what: &str, log: &dyn Fn(&str)) -> Result<()> {
+fn download(r: &Remote, to: &Path, what: &str, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
+    download_with(r, to, what, stop, Duration::from_secs(30), log)
+}
+
+/// quiet: これだけ何も届かなければ、つなぎ直す
+fn download_with(
+    r: &Remote,
+    to: &Path,
+    what: &str,
+    stop: &AtomicBool,
+    quiet: Duration,
+    log: &dyn Fn(&str),
+) -> Result<()> {
     let part = to.with_extension("part");
     if fs::metadata(to).is_ok_and(|m| m.len() == r.size) {
         return Ok(());
@@ -163,10 +192,11 @@ fn download(r: &Remote, to: &Path, what: &str, log: &dyn Fn(&str)) -> Result<()>
         if have >= r.size {
             break;
         }
-        match fetch(r, &part, have, &|n| log(&format!("{what}をダウンロード中 {} / {}MB", mb(n), mb(r.size))))
-        {
+        let tell = |n| log(&format!("{what}をダウンロード中 {} / {}MB", mb(n), mb(r.size)));
+        match fetch(r, &part, have, stop, quiet, &tell) {
             Ok(()) => {}
             Err(e) => {
+                go_on(stop)?;
                 let more = fs::metadata(&part).map_or(0, |m| m.len()) > have;
                 fails = if more { 1 } else { fails + 1 };
                 if fails >= 4 {
@@ -174,7 +204,11 @@ fn download(r: &Remote, to: &Path, what: &str, log: &dyn Fn(&str)) -> Result<()>
                         "{what}をダウンロードできません（もう一度実行すると続きから始まります）"
                     )));
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2 << fails));
+                log(&format!("{what}の接続が切れました。つなぎ直しています"));
+                for _ in 0..10 << fails {
+                    std::thread::sleep(Duration::from_millis(200));
+                    go_on(stop)?;
+                }
             }
         }
     }
@@ -185,11 +219,20 @@ fn download(r: &Remote, to: &Path, what: &str, log: &dyn Fn(&str)) -> Result<()>
     Ok(fs::rename(&part, to)?)
 }
 
-fn fetch(r: &Remote, part: &Path, have: u64, tell: &dyn Fn(u64)) -> Result<()> {
+fn fetch(
+    r: &Remote,
+    part: &Path,
+    have: u64,
+    stop: &AtomicBool,
+    quiet: Duration,
+    tell: &dyn Fn(u64),
+) -> Result<()> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .user_agent("mapforge")
-        .timeout_connect(Some(std::time::Duration::from_secs(20)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .timeout_resolve(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(quiet)) // 本体の途中で通信が止まったとき
         .build()
         .into();
     let mut q = agent.get(r.url);
@@ -204,6 +247,7 @@ fn fetch(r: &Remote, part: &Path, have: u64, tell: &dyn Fn(u64)) -> Result<()> {
     let (mut buf, mut told) = (vec![0; 1 << 18], n);
     tell(n);
     loop {
+        go_on(stop)?;
         let k = body.read(&mut buf)?;
         if k == 0 {
             break;
@@ -308,6 +352,37 @@ fn nearest(x: f64) -> f16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 途中で黙り込むサーバーを相手に: やめると言えばすぐ戻り、続きから再開できる。
+    #[test]
+    fn a_stalled_download_can_be_stopped() {
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url: &'static str = format!("http://{}/", server.local_addr().unwrap()).leak();
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for s in server.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0; 2048]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789");
+                open.push(s); // つないだまま、残りを送らない
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("mapforge-dl-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let r = Remote { url, size: 1000, sha256: "" };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let e = download_with(&r, &dir.join("x"), "試験", &stop, Duration::from_millis(500), &|_| {});
+        assert!(e.unwrap_err().to_string().contains("中止しました"));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cuts_and_turns() {

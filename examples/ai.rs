@@ -12,7 +12,7 @@ fn main() -> Result<()> {
     let device = if a.iter().any(|x| x == "cpu") { Device::Cpu } else { Device::Auto };
     let log = |s: &str| eprintln!("{s}");
     match a[0].as_str() {
-        "setup" => setup::setup(&log),
+        "setup" => setup::setup(&Default::default(), &log),
         "parity" => parity(device, a.iter().filter_map(|x| x.parse().ok()).next().unwrap_or(3)),
         "make" => {
             let (song, audio) = Song::load(Path::new(&a[1]), Hints::default())?;

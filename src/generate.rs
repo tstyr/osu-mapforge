@@ -329,7 +329,8 @@ pub fn red_lines(tempo: &Tempo) -> Vec<TimingPoint> {
     let line = |(i, s): (usize, &analysis::Segment)| {
         let bar = s.beat_length * METER as f64;
         let t = if i == 0 { s.time - (s.time / bar).floor() * bar } else { s.time };
-        TimingPoint::red(t * 1000.0, s.beat_length * 1000.0, METER as i32)
+        // ノーツと同じ丸め方をする。端数を残すと、赤線と同時のノーツが赤線の手前になってしまう
+        TimingPoint::red((t * 1000.0).round_ties_even(), s.beat_length * 1000.0, METER as i32)
     };
     tempo.segments.iter().enumerate().map(line).collect()
 }
@@ -473,9 +474,33 @@ pub fn splice(song: &Song, old: &Made, new: &Made, start_ms: i32, end_ms: i32) -
             bm.objects.push(o);
         }
     }
+    bm.timing = splice_timing(&old.beatmap.timing, &new.beatmap.timing, start_ms as f64, end_ms as f64);
     set_breaks(&mut bm);
     let issues = check::problems(&bm, song.features.duration * 1000.0);
     Ok(Made { stars: check::stars(&bm)?, beatmap: bm, issues, ..old.clone() })
+}
+
+/// 速さ・音量・サビの指定も start..end だけ new に替える。赤線は両方とも同じであること。
+/// 指定は次の指定まで続くものなので、境目にはその時点の状態を書き足す。
+fn splice_timing(old: &[TimingPoint], new: &[TimingPoint], start: f64, end: f64) -> Vec<TimingPoint> {
+    let after = end + 1.0; // ノーツの時刻は整数なので、範囲の次のノーツは早くてもここ
+    let state = |from: &[TimingPoint], t: f64| {
+        let p = from.iter().rfind(|p| p.time <= t)?;
+        Some(TimingPoint { time: t, beat_length: -100.0 / p.sv(), uninherited: false, ..p.clone() })
+    };
+    let mut out: Vec<TimingPoint> = old.iter().filter(|p| p.time < start).cloned().collect();
+    let mut join = |t: f64, from: &[TimingPoint], rest: &mut dyn Iterator<Item = &TimingPoint>| {
+        let rest: Vec<_> = rest.cloned().collect();
+        let look = |p: &TimingPoint| (p.sv(), p.volume, p.kiai, p.sample_set);
+        // すでに同じ状態なら書き足さない
+        out.extend(rest.iter().filter(|p| p.uninherited && p.time <= t).cloned());
+        let edge = state(from, t).filter(|p| out.last().is_none_or(|l| look(l) != look(p)));
+        out.extend(edge);
+        out.extend(rest.into_iter().filter(|p| p.time > t));
+    };
+    join(start, new, &mut new.iter().filter(|p| (start..=end).contains(&p.time)));
+    join(after, old, &mut old.iter().filter(|p| p.time > end));
+    out
 }
 
 #[cfg(test)]
@@ -529,6 +554,42 @@ mod tests {
         };
         assert_eq!(outside(&a), outside(&c));
         assert_ne!(a.beatmap.objects, c.beatmap.objects);
+    }
+
+    /// AIの譜面はスライダーごとに速さが違う。差し替えても、それぞれ元の速さのままでないといけない。
+    #[test]
+    fn splice_keeps_the_speed_of_each_side() {
+        let s = song();
+        let base =
+            make_map(&s, 3.5, &Options { engine: Engine::Rule, ..Default::default() }, &|_| {}).unwrap();
+        let with_speed = |speed: f64, volume: i32| {
+            let mut m = base.clone();
+            m.beatmap.timing.retain(|p| p.uninherited);
+            let first = m.beatmap.timing[0].clone();
+            let green = TimingPoint { beat_length: -100.0 / speed, uninherited: false, volume, ..first };
+            m.beatmap.timing.push(green);
+            for o in m.beatmap.objects.iter_mut().filter(|o| o.kind == crate::osufile::Kind::Slider) {
+                o.length *= speed;
+            }
+            m
+        };
+        let (a, b) = (with_speed(0.5, 40), with_speed(0.8, 90));
+        let c = splice(&s, &a, &b, 20_000, 30_000).unwrap();
+        let slow = |m: &Made| m.issues.iter().filter(|i| i.contains("速度")).count();
+        assert_eq!(slow(&c), 0, "{:?}", c.issues);
+        let sliders = |inside: bool| {
+            let m = &c.beatmap;
+            let all = m.objects.iter().filter(|o| o.kind == crate::osufile::Kind::Slider);
+            all.filter(|o| (20_000..=30_000).contains(&o.time) == inside)
+                .map(|o| m.sv_at(o.time as f64))
+                .collect()
+        };
+        let (inner, outer): (Vec<f64>, Vec<f64>) = (sliders(true), sliders(false));
+        assert!(inner.len() > 3 && outer.len() > 3);
+        assert!(inner.iter().all(|v| (v - 0.8).abs() < 1e-9), "{inner:?}");
+        assert!(outer.iter().all(|v| (v - 0.5).abs() < 1e-9), "{outer:?}");
+        let volume = |t: f64| c.beatmap.timing.iter().rfind(|p| p.time <= t).unwrap().volume;
+        assert_eq!([19_999.0, 20_000.0, 30_000.0, 30_001.0].map(volume), [40, 90, 90, 40]);
     }
 
     #[test]

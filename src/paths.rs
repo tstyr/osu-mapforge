@@ -37,9 +37,11 @@ pub fn style_file(name: &str) -> PathBuf {
     styles().join(format!("{name}.style.npz"))
 }
 
-/// 名前かパスから手本を探す。標準の手本をまだ作っていないときは None（配置をルールで補う）。
+/// 名前かパスから手本を探す。名前が空のときと、標準の手本をまだ作っていないときは None（配置をルールで補う）。
 pub fn find_style(name: &str) -> Result<Option<PathBuf>> {
-    let name = if name.is_empty() { "default" } else { name };
+    if name.is_empty() {
+        return Ok(None);
+    }
     // 標準の手本がなければ、osu! の譜面から覚えたものを使う
     let spare = if name == "default" { FROM_OSU } else { name };
     for p in [style_file(name), style_file(spare), PathBuf::from(name)] {

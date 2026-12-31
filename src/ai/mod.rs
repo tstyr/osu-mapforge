@@ -64,8 +64,9 @@ pub fn make_map(
     log: &dyn Fn(&str),
 ) -> Result<Made> {
     let stars = stars.clamp(1.0, 9.0);
+    let on = if model.on_gpu() { "" } else { "（CPU）" };
     let mut run = |ask, range, what: &str| {
-        attempt(model, song, audio, stars, ask, opt, range, &|p| log(&format!("{what} {p}%")))
+        attempt(model, song, audio, stars, ask, opt, range, &|p| log(&format!("{what}{on} {p}%")))
     };
     if let Job::Part { start, end, ask } = job {
         return run(ask, Some((start, end)), "AIで作り直し中");

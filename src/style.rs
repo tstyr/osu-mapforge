@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 
 use crate::npz::{self, Array, Data, Npz};
 use crate::osufile::{Beatmap, Kind, P, curve_path, parse, read_osz};
@@ -253,24 +254,42 @@ impl Style {
 /// フォルダ・.osz・.osu から osu!standard の譜面を集める。壊れたファイルは飛ばす。
 /// 多すぎるときは、偏らないよう limit 個のファイルを無作為に選ぶ。
 pub fn collect(paths: &[PathBuf], limit: usize, log: &dyn Fn(&str)) -> Vec<Beatmap> {
-    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>, unsure: &mut Vec<PathBuf>) {
         let mut items: Vec<_> = std::fs::read_dir(p).into_iter().flatten().flatten().collect();
         items.sort_by_key(|e| e.file_name());
         for e in items {
             // リンクはたどらない（輪になっていると終わらない）
             match e.file_type() {
-                Ok(t) if t.is_dir() => walk(&e.path(), out),
-                Ok(t) if t.is_file() && is_map(&e.path()) => out.push(e.path()),
+                Ok(t) if t.is_dir() => walk(&e.path(), out, unsure),
+                Ok(t) if t.is_file() => match ext(&e.path()).as_str() {
+                    "osz" | "osu" => out.push(e.path()),
+                    "" => unsure.push(e.path()),
+                    _ => {}
+                },
                 _ => {}
             }
         }
     }
-    let mut files = vec![];
+    let (mut files, mut unsure) = (vec![], vec![]);
     for p in paths {
-        if p.is_dir() { walk(p, &mut files) } else { files.push(p.clone()) }
+        if p.is_dir() { walk(p, &mut files, &mut unsure) } else { files.push(p.clone()) }
     }
+    let mut rng = fastrand::Rng::with_seed(1);
+    // osu! lazer は、音や画像も含めた何万ものファイルを、拡張子なしで置いている。中を見るのは
+    // 時間がかかるので、混ぜておいて、必要な数が見つかったらやめる
+    rng.shuffle(&mut unsure);
+    let mut found = vec![];
+    for (i, some) in unsure.chunks(512).enumerate() {
+        if found.len() >= limit {
+            break;
+        }
+        log(&format!("譜面を探しています（{}個まで確認）", i * 512));
+        found.extend(some.par_iter().filter(|p| is_map(p)).cloned().collect::<Vec<_>>());
+    }
+    found.truncate(limit);
+    files.extend(found);
     if files.len() > limit {
-        fastrand::Rng::with_seed(1).shuffle(&mut files);
+        rng.shuffle(&mut files);
         files.truncate(limit);
     }
     let mut out = vec![];
@@ -289,17 +308,11 @@ pub fn collect(paths: &[PathBuf], limit: usize, log: &dyn Fn(&str)) -> Vec<Beatm
     out
 }
 
+/// 拡張子のないファイルが .osu かどうか。
 fn is_map(p: &Path) -> bool {
-    match ext(p).as_str() {
-        "osz" | "osu" => true,
-        // osu! lazer は、中身のハッシュを名前にして拡張子なしで置いている
-        "" => {
-            let mut head = vec![];
-            let n = std::fs::File::open(p).and_then(|f| f.take(24).read_to_end(&mut head));
-            n.is_ok() && String::from_utf8_lossy(&head).contains("osu file format")
-        }
-        _ => false,
-    }
+    let mut head = vec![];
+    let n = std::fs::File::open(p).and_then(|f| f.take(24).read_to_end(&mut head));
+    n.is_ok() && String::from_utf8_lossy(&head).contains("osu file format")
 }
 
 fn ext(p: &Path) -> String {

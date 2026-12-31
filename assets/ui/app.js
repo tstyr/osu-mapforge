@@ -6,16 +6,24 @@ let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false, 
 
 // ---- 通信 ------------------------------------------------------------------
 async function api(path, opt) {
-  const r = await fetch(path, opt);
-  const j = await r.json().catch(() => ({ error: `サーバーの応答を読めません (${r.status})` }));
-  if (!r.ok) throw new Error(j.error || `エラー (${r.status})`);
-  return j;
+  const r = await call(path, opt);
+  return r.json();
 }
-const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-async function wait(started) {
+async function call(path, opt) {
+  const r = await fetch(path, opt).catch(() => { throw new Error("mapforge につながりません。黒い画面を閉じていたら、もう一度起動してください"); });
+  if (r.ok) return r;
+  if (r.status === 413) throw new Error(TOO_BIG);
+  const j = await r.json().catch(() => ({}));
+  throw new Error(j.error || `エラー (${r.status})`);
+}
+const TOO_BIG = "ファイルが大きすぎます（合計 300MB まで）";
+const checkSize = (files) => { if ([...files].reduce((n, f) => n + f.size, 0) > 299 * 2 ** 20) throw new Error(TOO_BIG); };
+const json = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const post = (path, body) => api(path, json(body));
+async function wait(started, out = $("busyText")) {
   for (;;) {
     const j = await api(`/api/job/${started.job}`);
-    $("busyText").textContent = j.text;
+    out.textContent = j.text;
     if (j.done) { if (j.error) throw new Error(j.error); return j.result; }
     await new Promise((r) => setTimeout(r, 350));
   }
@@ -59,7 +67,7 @@ const now = () => playing ? (ctx.currentTime - startedAt) * 1000 : pausedAt;
 
 function load(file) {
   return during("曲を読み込んでいます", async () => {
-    stop(); 
+    stop(); checkSize([file]);
     const s = await wait(await api("/api/song", { method: "POST", headers: { "X-Filename": encodeURIComponent(file.name) }, body: file }));
     const raw = await (await fetch(`/api/song/${s.id}/audio`)).arrayBuffer();
     buffer = await ctx.decodeAudioData(raw);
@@ -75,8 +83,9 @@ function setSong(s) {
     : "拍の音を鳴らして、曲と合っているか聴いてみてください。";
   listMaps();
 }
+// ボタンの分は、順番が来てから今の値で計算する（続けて押した分も全部効くように）
 const setTempo = (q) => during("拍を直しています", async () => {
-  setSong(await post(`/api/song/${song.id}/tempo`, { div: $("triple").checked ? 3 : 4, ...q }));
+  setSong(await post(`/api/song/${song.id}/tempo`, { div: $("triple").checked ? 3 : 4, ...(typeof q === "function" ? q() : q) }));
   if (maps.length) $("tempoNote").textContent = "拍を変えました。「譜面を作る」を押すと譜面に反映されます。";
 }, true);
 const manual = () => ({ bpm: +$("bpm").value, offset: +$("offset").value });
@@ -220,9 +229,15 @@ function listMaps() {
   $("info").textContent = m ? `${m.objects.length}ノーツ、AR${m.ar}、OD${m.od}、全部300なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
 }
 const mmss = (t) => `${Math.floor(t / 60000)}:${String(Math.floor(t / 1000) % 60).padStart(2, "0")}`;
+// 止まっているときは、何か変わったときだけ描く（AIの作成中に CPU と GPU を取り合わない）
+let drawn = [];
 function frame() {
-  schedule(); drawField(); drawStrip();
-  if (song) $("clock").textContent = `${mmss(now())} / ${mmss(song.duration)}`;
+  schedule();
+  const look = [now(), song, maps, maps[cur], cur, ...(sel || [0, 0]), field.clientWidth, field.clientHeight, strip.clientWidth, devicePixelRatio];
+  if (look.some((v, i) => v !== drawn[i])) {
+    drawn = look; drawField(); drawStrip();
+    if (song) $("clock").textContent = `${mmss(now())} / ${mmss(song.duration)}`;
+  }
   requestAnimationFrame(frame);
 }
 setInterval(schedule, 50); // 裏のタブでも音が途切れないように
@@ -241,18 +256,21 @@ $("stars").append(...LEVELS.map(([name, v], i) => {
 $("file").onchange = (e) => { if (e.target.files[0]) load(e.target.files[0]); e.target.value = ""; };
 addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.add("over"); });
 addEventListener("dragleave", () => $("drop").classList.remove("over"));
-addEventListener("drop", (e) => { e.preventDefault(); $("drop").classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) load(f); });
+addEventListener("drop", (e) => {
+  e.preventDefault(); $("drop").classList.remove("over"); const all = e.dataTransfer.files; if (!all.length) return;
+  if ($("learn").open) $("learnFiles").files = all; else load(all[0]);
+});
 $("play").onclick = () => (playing ? stop() : play());
 addEventListener("keydown", (e) => { if (e.code === "Space" && song && !/INPUT|SELECT|BUTTON|A/.test(e.target.tagName)) { e.preventDefault(); playing ? stop() : play(); } });
 $("vol").oninput = (e) => { gain.gain.value = +e.target.value; };
 $("density").oninput = (e) => { const v = +e.target.value; $("densityOut").textContent = v === 1 ? "標準" : `×${v}`; };
 $("bpm").onchange = () => setTempo({ bpm: +$("bpm").value });
-$("half").onclick = () => setTempo({ bpm: +$("bpm").value / 2, offset: +$("offset").value });
-$("double").onclick = () => setTempo({ bpm: +$("bpm").value * 2, offset: +$("offset").value });
+$("half").onclick = () => setTempo(() => ({ ...manual(), bpm: +$("bpm").value / 2 }));
+$("double").onclick = () => setTempo(() => ({ ...manual(), bpm: +$("bpm").value * 2 }));
 $("offset").onchange = () => setTempo(manual());
-$("earlier").onclick = () => setTempo({ ...manual(), offset: +$("offset").value - 5 });
-$("later").onclick = () => setTempo({ ...manual(), offset: +$("offset").value + 5 });
-$("flip").onclick = () => setTempo({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) });
+$("earlier").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset").value - 5 }));
+$("later").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset").value + 5 }));
+$("flip").onclick = () => setTempo(() => ({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) }));
 $("triple").onchange = () => setTempo(manual());
 document.querySelectorAll("[name=engine]").forEach((r) => { r.onchange = sync; });
 // 途中でやめられる作業
@@ -261,11 +279,18 @@ const long = (fn) => during("始めています", async () => {
   try { await fn(); } finally { making = false; }
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
-$("aiGo").onclick = () => during("始めています", async () => { await wait(await post("/api/ai", {})); await status(); });
+$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", {})); await status(); });
+const names = () => ({ title: $("title").value, artist: $("artist").value });
 $("make").onclick = () => long(async () => {
-  const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, title: $("title").value, artist: $("artist").value };
+  const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, ...names() };
   maps = (await wait(await post(`/api/song/${song.id}/make`, q))).map(number); cur = maps.length - 1; sel = null;
-  $("get").href = `/api/song/${song.id}/osz`; listMaps();
+  listMaps();
+});
+$("get").onclick = () => during("まとめています", async () => {
+  const r = await call(`/api/song/${song.id}/osz`, json(names()));
+  const a = document.createElement("a"), url = URL.createObjectURL(await r.blob());
+  a.href = url; a.download = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("filename*=UTF-8''")[1] || "map.osz"); a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 });
 $("redo").onclick = () => long(async () => {
   maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { index: cur, start: sel[0], end: sel[1] }))); listMaps();
@@ -274,24 +299,26 @@ $("learnOpen").onclick = () => { $("learnError").hidden = true; $("learn").showM
 $("learnCancel").onclick = () => $("learn").close();
 $("learnForm").onsubmit = async (e) => {
   e.preventDefault(); const f = new FormData(); f.append("name", $("learnName").value); for (const x of $("learnFiles").files) f.append("files", x);
-  learn(api("/api/style", { method: "POST", body: f }));
+  learn(() => { checkSize($("learnFiles").files); return api("/api/style", { method: "POST", body: f }); });
 };
-$("songsGo").onclick = () => learn(post("/api/style/songs", {}));
-async function learn(started) {
+$("songsGo").onclick = () => learn(() => post("/api/style/songs", {}));
+async function learn(start) {
   const go = [$("learnGo"), $("songsGo")]; go.forEach((b) => { b.disabled = true; });
-  $("learnError").hidden = true; $("learnGo").textContent = "覚えています…";
-  try { const r = await wait(await started); setStyles(r.styles, r.name); $("learn").close(); }
+  $("learnError").hidden = true; $("learnText").textContent = "始めています"; $("learnText").hidden = false;
+  try { const r = await wait(await start(), $("learnText")); setStyles(r.styles, r.name); $("learn").close(); }
   catch (err) { $("learnError").textContent = err.message; $("learnError").hidden = false; }
-  go.forEach((b) => { b.disabled = false; }); $("learnGo").textContent = "覚えさせる";
+  go.forEach((b) => { b.disabled = false; }); $("learnText").hidden = true;
 }
+// pick がなければ、標準、osu! の譜面、最初の1つ、の順に選ぶ
 function setStyles(list, pick) {
-  $("style").replaceChildren(...list.map((n) => new Option(n === "default" ? "標準（いろいろな作者）" : n, n, false, n === pick)));
-  if (!list.includes("default")) $("style").prepend(new Option("手本なし（配置はルールで補う）", "", !list.length, !pick || pick === "default"));
+  const all = [...list, ""], first = [pick, "default", "osu!の譜面", ...all].find((n) => all.includes(n));
+  const label = (n) => ({ default: "標準（いろいろな作者）", "": "手本なし（配置はルールで補う）" })[n] ?? n;
+  $("style").replaceChildren(...all.map((n) => new Option(label(n), n, false, n === first)));
 }
 async function status() {
   const s = await api("/api/status");
-  aiReady = s.ai; setStyles(s.styles, $("style").value || "default"); $("songsRow").hidden = !s.songs;
-  $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "GPUがないのでCPUで動かす（かなり遅い）"}`;
+  aiReady = s.ai; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }
 status(); sync(); frame();

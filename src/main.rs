@@ -200,7 +200,7 @@ fn main() {
                 println!("{} 譜面 / {} ノーツを「{name}」として覚えました", s.maps(), s.len());
                 Ok(())
             }
-            Some(Cmd::AiSetup) => ai::setup::setup(&say),
+            Some(Cmd::AiSetup) => ai::setup::setup(&Default::default(), &say),
             Some(Cmd::AiTest { on }) => {
                 anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");
                 let mut m = ai::Model::open(&ai::setup::dir(), on.device(), &say)?;

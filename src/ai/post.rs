@@ -281,7 +281,7 @@ fn finish_slider(
 fn add_green_lines(bm: &mut Beatmap, mut changes: Vec<(i32, Change)>) {
     changes.sort_by_key(|c| c.0);
     let reds = std::mem::take(&mut bm.timing);
-    let first = reds[0].time;
+    let mut last_red = reds[0].time;
     let mut out: Vec<TimingPoint> = vec![];
     let (mut speed, mut volume, mut kiai) = (1.0, reds[0].volume, false);
     let mut next_red = reds.into_iter().peekable();
@@ -291,6 +291,7 @@ fn add_green_lines(bm: &mut Beatmap, mut changes: Vec<(i32, Change)>) {
         while let Some(mut r) = next_red.next_if(|r| r.time <= time + 1.0) {
             (r.volume, r.kiai) = (volume, kiai);
             speed = 1.0; // 赤線で速さは元に戻る
+            last_red = r.time;
             out.push(r);
         }
         if i >= changes.len() {
@@ -306,7 +307,7 @@ fn add_green_lines(bm: &mut Beatmap, mut changes: Vec<(i32, Change)>) {
             i += 1;
         }
         if before != (speed, volume, kiai) {
-            let mut p = TimingPoint::red(time.max(first), -100.0 / speed, 4);
+            let mut p = TimingPoint::red(time.max(last_red), -100.0 / speed, 4);
             (p.uninherited, p.volume, p.kiai) = (false, volume, kiai);
             out.push(p);
         }
@@ -330,6 +331,13 @@ mod tests {
         assert_eq!(resnap(290, &reds, 4), 200); // 300 は 1/2 の位置なので 1/4 では選ばない
         assert_eq!(resnap(1070, &reds, 4), 1075);
         assert_eq!(resnap(1310, &reds, 1), 1300);
+    }
+
+    #[test]
+    fn speed_survives_a_red_line_at_the_same_time() {
+        let mut bm = Beatmap { timing: vec![red(0.0, 400.0), red(10000.4, 300.0)], ..Default::default() };
+        add_green_lines(&mut bm, vec![(10000, Change::Speed(1.5))]);
+        assert_eq!(bm.sv_at(10000.0), 1.5, "{:?}", bm.timing);
     }
 
     #[test]

@@ -81,7 +81,7 @@ input[type="range"] { accent-color: var(--ink); min-width: 0; }
 #play { width: 78px; font-weight: 700; background: var(--ink); color: #fff; border-color: var(--ink); }
 #clock { font-variant-numeric: tabular-nums; min-width: 92px; }
 .info { flex: 1; color: var(--soft); min-width: 120px; }
-.get { background: var(--ink); color: #fff; padding: 6px 16px; border-radius: 99px; font-weight: 700; text-decoration: none; }
+.get { border: 0; background: var(--ink); color: #fff; padding: 6px 16px; border-radius: 99px; font-weight: 700; text-decoration: none; }
 #redo { background: var(--sun); border-color: var(--ink); font-weight: 700; }
 .lanes { display: grid; grid-template-columns: 132px minmax(0, 1fr); background: var(--sheet); border-radius: 12px; overflow: hidden; }
 .names { padding-top: 52px; }

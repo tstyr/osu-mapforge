@@ -76,7 +76,7 @@
       <label class="slide small">曲の音量<input id="vol" type="range" min="0" max="1" step="0.05" value="0.6"></label>
       <span class="info" id="info"></span>
       <button type="button" id="redo" hidden>選んだ範囲を作り直す</button>
-      <a class="get" id="get" hidden>.osz を保存</a>
+      <button type="button" class="get" id="get" hidden>.osz を保存</button>
     </div>
     <div class="lanes"><div class="names" id="names"></div><canvas id="strip" tabindex="0" aria-label="曲全体の帯。クリックで移動、ドラッグで範囲を選択"></canvas></div>
   </section>
@@ -88,7 +88,8 @@
     <p>.osz か .osu を選ぶと、配置のくせを覚えます。10譜面以上あると形が偏りにくくなります。</p>
     <label>名前<input id="learnName" required maxlength="40" placeholder="例: ジャンプ多め"></label>
     <label>譜面<input id="learnFiles" type="file" multiple required accept=".osz,.osu"></label>
-    <p class="error" id="learnError" hidden></p>
+    <p class="error" id="learnError" role="alert" hidden></p>
+    <p class="hint" id="learnText" role="status" hidden></p>
     <p class="hint" id="songsRow" hidden>osu! に入っている曲からまとめて覚えることもできます。<button type="button" id="songsGo">osu! の譜面から覚える</button></p>
     <div class="row end"><button type="button" id="learnCancel">やめる</button><button class="go" id="learnGo">覚えさせる</button></div>
   </form>

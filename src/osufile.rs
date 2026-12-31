@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write as _};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 pub const WIDTH: f64 = 512.0;
 pub const HEIGHT: f64 = 384.0;
@@ -376,7 +376,11 @@ fn parse_timing(s: &str) -> Option<TimingPoint> {
 fn parse_object(s: &str) -> Option<HitObject> {
     let f: Vec<&str> = s.split(',').collect();
     let t: i32 = f.get(3)?.trim().parse().ok()?;
-    let mut o = HitObject::circle(float(f[2])? as i32, float(f[0])? as i32, float(f[1])? as i32);
+    // osu! (lazer) と同じ上限。いたずらで桁外れの値を入れた譜面がある
+    const FAR: f64 = 131_072.0;
+    const MANY: i32 = 9000;
+    let place = |s: &str| float(s).filter(|v| v.abs() <= FAR).map(|v| v as i32);
+    let mut o = HitObject::circle(float(f[2])? as i32, place(f[0])?, place(f[1])?);
     o.new_combo = t & 4 != 0;
     o.hitsound = f.get(4)?.trim().parse().ok()?;
     let pair = |s: &str| {
@@ -402,7 +406,7 @@ fn parse_object(s: &str) -> Option<HitObject> {
     o.curve = parts.next()?.chars().next()?;
     for p in parts.filter(|p| p.contains(':')) {
         let (x, y) = p.split_once(':')?;
-        o.points.push((float(x)? as i32, float(y.split(':').next()?)? as i32));
+        o.points.push((place(x)?, place(y.split(':').next()?)?));
     }
     o.slides = f.get(6)?.trim().parse().ok()?;
     o.length = f.get(7).map_or(Some(0.0), |v| float(v))?;
@@ -413,7 +417,8 @@ fn parse_object(s: &str) -> Option<HitObject> {
         o.edge_samples = e.split('|').map(pair).collect();
     }
     o.sample = sample(10);
-    (!o.points.is_empty() && o.length > 0.0 && o.slides >= 1).then_some(o)
+    let ok = o.length > 0.0 && o.length <= FAR && (1..=MANY).contains(&o.slides);
+    (!o.points.is_empty() && ok).then_some(o)
 }
 
 // ---- スライダーの形 ---------------------------------------------------------
@@ -511,7 +516,7 @@ fn arc(a: P, b: P, c: P) -> Vec<P> {
     let (t0, tb, t1) = (ang(a), ang(b), ang(c));
     let ccw = (tb - t0).rem_euclid(TAU) < (t1 - t0).rem_euclid(TAU);
     let sweep = if ccw { (t1 - t0).rem_euclid(TAU) } else { -(t0 - t1).rem_euclid(TAU) };
-    let n = ((sweep.abs() * r / 6.0) as usize).max(8);
+    let n = ((sweep.abs() * r / 6.0) as usize).clamp(8, 4096); // ほぼ直線だと半径が限りなく大きくなる
     (0..=n)
         .map(|i| {
             let t = t0 + sweep * i as f64 / n as f64;
@@ -585,29 +590,43 @@ pub fn pack_osz(maps: &[Beatmap], audio: (&str, &[u8])) -> Result<Vec<u8>> {
     let store = pack.compression_method(zip::CompressionMethod::Stored); // 音声は縮まないのでそのまま
     z.start_file(audio.0, store)?;
     z.write_all(audio.1)?;
+    let mut used: Vec<String> = vec![];
     for m in maps {
-        // 中のファイル名は、文字化けしないよう英数字だけにする
-        let name = format!(
-            "{} - {} ({}) [{}]",
-            ascii(&m.artist),
-            ascii(&m.title),
-            ascii(&m.creator),
-            ascii(&m.version)
-        );
-        z.start_file(safe_name(&name) + ".osu", pack)?;
+        // 中のファイル名は、文字化けしないよう英数字だけにする。長いときは曲名の方を縮める
+        // （難易度名が切れると、どれも同じ名前になってしまう）
+        let short = |s: &str, n: usize| ascii(s).chars().take(n).collect::<String>();
+        let mut k = 1;
+        let name = loop {
+            let count = if k > 1 { format!(" {k}") } else { String::new() };
+            let tail = format!(" ({}) [{}{count}]", short(&m.creator, 16), short(&m.version, 24));
+            let head = short(&format!("{} - {}", ascii(&m.artist), ascii(&m.title)), 80 - tail.len());
+            let name = safe_name(&(head.trim_end().to_string() + &tail)) + ".osu";
+            if !used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+                break name;
+            }
+            k += 1;
+        };
+        z.start_file(&name, pack)?;
+        used.push(name);
         z.write_all(m.dumps().as_bytes())?;
     }
     Ok(z.finish()?.into_inner())
 }
 
 pub fn read_osz(path: &Path) -> Result<Vec<Beatmap>> {
+    // 展開すると巨大になる細工をした zip でメモリを使い切らないための上限
+    const MAX_FILE: u64 = 10 << 20;
+    const MAX_ALL: usize = 100 << 20;
+    let mut total = 0;
     let mut z = zip::ZipArchive::new(std::fs::File::open(path)?).context("zip として開けません")?;
     let mut out = vec![];
     for i in 0..z.len() {
         let mut f = z.by_index(i)?;
         if f.name()?.to_lowercase().ends_with(".osu") {
             let mut raw = vec![];
-            f.by_ref().take(50 << 20).read_to_end(&mut raw)?;
+            f.by_ref().take(MAX_FILE).read_to_end(&mut raw)?;
+            total += raw.len();
+            ensure!(total <= MAX_ALL, "中の譜面が大きすぎます");
             out.push(parse(&String::from_utf8_lossy(&raw)));
         }
     }
@@ -670,6 +689,17 @@ mod tests {
     }
 
     #[test]
+    fn absurd_sliders_are_harmless() {
+        let m = parse(
+            "[TimingPoints]\n0,500,4\n[HitObjects]\n0,0,100,2,0,L|9:9,2000000000,50\n\
+             0,0,200,2,0,L|9:9,1,1e12\n-10000,0,300,2,0,P|10001:1|10000:1,1,100\n",
+        );
+        assert_eq!(m.objects.len(), 1);
+        assert!(control_path('P', &[(-10000.0, 0.0), (10001.0, 1.0), (10000.0, 1.0)]).len() < 5000);
+        assert!(curve_path(&m.objects[0], 4.0).len() < 100);
+    }
+
+    #[test]
     fn path_has_the_right_length() {
         for (c, pts) in [
             ('L', vec![(200, 100)]),
@@ -692,6 +722,21 @@ mod tests {
         assert!(
             curve_path(&o, 4.0).iter().all(|p| (0.0..=512.0).contains(&p.0) && (0.0..=384.0).contains(&p.1))
         );
+    }
+
+    #[test]
+    fn long_names_keep_the_difficulties_apart() {
+        let long = "Very Long Name From The Original Soundtrack".repeat(2);
+        let map =
+            |v: &str| Beatmap { title: long.clone(), artist: long.clone(), version: v.into(), ..sample() };
+        // 記号だけの名前は英数字にするとどちらも Untitled になる
+        let maps = [map("Normal"), map("Hard"), map("★"), map("☆")];
+        let z = pack_osz(&maps, ("audio.mp3", b"x")).unwrap();
+        let z = zip::ZipArchive::new(std::io::Cursor::new(z)).unwrap();
+        let names: Vec<_> = z.file_names().map(|n| n.unwrap().to_string()).collect();
+        assert_eq!(names.len(), 5, "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("[Hard].osu")), "{names:?}");
+        assert!(names.iter().all(|n| n.len() <= 100), "{names:?}");
     }
 
     #[test]

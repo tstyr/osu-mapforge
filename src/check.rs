@@ -12,6 +12,12 @@ pub fn stars(bm: &Beatmap) -> Result<f64> {
     Ok(rosu_pp::Difficulty::new().calculate(&load(&bm.dumps())?).stars())
 }
 
+/// 他人の譜面用。計算が終わらなくなるような、遊ぶためでない譜面は断る。
+pub fn stars_of_any(bm: &Beatmap) -> Result<f64> {
+    let map = load(&bm.dumps())?;
+    Ok(rosu_pp::Difficulty::new().checked_calculate(&map).context("ふつうの譜面ではありません")?.stars())
+}
+
 pub fn max_pp(bm: &Beatmap) -> Result<f64> {
     Ok(rosu_pp::Performance::new(&load(&bm.dumps())?).calculate().pp())
 }

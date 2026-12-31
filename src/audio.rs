@@ -4,7 +4,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_VORBIS};
@@ -37,6 +37,7 @@ fn codecs() -> &'static CodecRegistry {
 pub fn decode(path: &Path) -> Result<Audio> {
     let file =
         std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    const LONGEST: usize = 30 * 60;
     let what = "音声として読めないファイルです。mp3 / ogg / wav / flac / m4a / opus で試してください";
     let mut hint = Hint::new();
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {
@@ -73,6 +74,10 @@ pub fn decode(path: &Path) -> Result<Audio> {
                 let spec = a.spec();
                 if rate == 0 {
                     rate = spec.rate();
+                    ensure!(
+                        (4000..=384_000).contains(&rate),
+                        "サンプリング周波数が特殊で読めません ({rate}Hz)"
+                    );
                     channels = vec![vec![]; spec.channels().count().max(1)];
                 } else if rate != spec.rate() {
                     bail!("途中でサンプリング周波数が変わる音声には対応していません");
@@ -88,6 +93,9 @@ pub fn decode(path: &Path) -> Result<Audio> {
             // 壊れた所は無音で埋める。詰めると、そこから後の拍が全部ずれてしまう
             Err(Error::DecodeError(_)) => channels.iter_mut().for_each(|c| c.resize(c.len() + last, 0.0)),
             Err(_) => break,
+        }
+        if channels.first().is_some_and(|c| c.len() > rate as usize * LONGEST) {
+            bail!("曲が長すぎます（{}分まで）", LONGEST / 60);
         }
     }
     let len = channels.first().map_or(0, Vec::len).saturating_sub(extra);

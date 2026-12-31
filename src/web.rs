@@ -15,6 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -53,6 +54,7 @@ struct App {
     jobs: Arc<Mutex<HashMap<String, Progress>>>,
     queue: Sender<(String, Work)>,
     stop: Arc<AtomicBool>,
+    device: Device,
 }
 
 type Shared = State<Arc<App>>;
@@ -111,7 +113,7 @@ impl App {
                 }
             }
         });
-        Arc::new(Self { sessions: Mutex::default(), jobs, queue, stop })
+        Arc::new(Self { sessions: Mutex::default(), jobs, queue, stop, device })
     }
 
     fn start(&self, work: impl FnOnce(&mut Maker, &dyn Fn(&str)) -> Result<Value> + Send + 'static) -> Reply {
@@ -165,7 +167,7 @@ fn app(device: Device) -> Router {
         .route("/api/song/{id}/tempo", post(tempo))
         .route("/api/song/{id}/make", post(make))
         .route("/api/song/{id}/redo", post(redo))
-        .route("/api/song/{id}/osz", get(osz))
+        .route("/api/song/{id}/osz", post(osz))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -173,11 +175,16 @@ fn app(device: Device) -> Router {
         .with_state(App::new(device))
 }
 
-async fn status() -> Json<Value> {
+async fn status(State(app): Shared) -> Json<Value> {
     let gpus = ai::gpu::list();
+    let gpu = match app.device {
+        Device::Auto => ai::gpu::best(&gpus),
+        Device::Gpu(id) => gpus.iter().find(|g| g.id == id),
+        Device::Cpu => None,
+    };
     Json(json!({
         "ai": ai::setup::ready(),
-        "gpu": ai::gpu::best(&gpus).map(|g| &g.name),
+        "gpu": gpu.map(|g| &g.name),
         "styles": style_names(),
         "songs": !paths::osu_songs().is_empty(),
     }))
@@ -189,7 +196,7 @@ async fn stop(State(app): Shared) -> Json<Value> {
 }
 
 async fn ai_setup(State(app): Shared) -> Reply {
-    app.start(|_, tell| ai::setup::setup(tell).map(|_| json!({})))
+    app.start(|maker, tell| ai::setup::setup(&maker.stop, tell).map(|_| json!({})))
 }
 
 async fn job(State(app): Shared, Url(id): Url<String>) -> Reply {
@@ -362,8 +369,26 @@ struct MakeForm {
     #[serde(default)]
     style: String,
     density: Option<f64>,
+    #[serde(flatten)]
+    names: Names,
+}
+
+#[derive(Deserialize)]
+struct Names {
     title: Option<String>,
     artist: Option<String>,
+}
+
+impl Names {
+    /// 画面で書き換えた曲名などを反映する。空なら元のまま。
+    fn apply(self, p: &mut Project) {
+        for (to, from) in [(&mut p.song.title, self.title), (&mut p.song.artist, self.artist)] {
+            let v: String = from.unwrap_or_default().trim().chars().take(200).collect();
+            if !v.is_empty() {
+                *to = v;
+            }
+        }
+    }
 }
 
 async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>) -> Reply {
@@ -381,16 +406,7 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
     }
     stars.sort_by(f64::total_cmp);
     let density = within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?;
-    {
-        let mut p = s.project.write().unwrap();
-        for (to, from) in [(0, q.title), (1, q.artist)] {
-            if let Some(v) =
-                from.map(|v| v.trim().chars().take(200).collect::<String>()).filter(|v| !v.is_empty())
-            {
-                *(if to == 0 { &mut p.song.title } else { &mut p.song.artist }) = v;
-            }
-        }
-    }
+    q.names.apply(&mut s.project.write().unwrap());
     app.start(move |maker, tell| {
         let style = if engine == Engine::Style { load_style(&q.style)? } else { None };
         let opt = Options { engine, style, seed: fastrand::u64(..1 << 40), density, ..Default::default() };
@@ -440,12 +456,13 @@ async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>)
     })
 }
 
-async fn osz(State(app): Shared, Url(id): Url<String>) -> Result<Response, Fail> {
+async fn osz(State(app): Shared, Url(id): Url<String>, Json(names): Json<Names>) -> Result<Response, Fail> {
     let s = app.session(&id)?;
     let maps = s.maps.lock().unwrap();
     if maps.is_empty() {
         return Err(anyhow!("先に譜面を作ってください").into());
     }
+    names.apply(&mut s.project.write().unwrap());
     let (name, bytes) = s.project.read().unwrap().package(maps.iter().map(|m| &m.0))?;
     let quoted: String = name
         .bytes()
@@ -493,7 +510,8 @@ pub fn learn_from(from: &[PathBuf], name: &str, log: &dyn Fn(&str)) -> Result<St
     log("譜面を集めています");
     let maps = style::collect(from, MAX_LEARN, log);
     log(&format!("{}譜面の形を覚えています", maps.len()));
-    let rated: Vec<_> = maps.into_iter().filter_map(|m| Some((check::stars(&m).ok()?, m))).collect();
+    let rated: Vec<_> =
+        maps.into_par_iter().filter_map(|m| Some((check::stars_of_any(&m).ok()?, m))).collect();
     let made = Style::build(&rated)?;
     made.save(&paths::style_file(name))?;
     Ok(made)

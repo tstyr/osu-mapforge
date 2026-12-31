@@ -91,7 +91,7 @@ fn parse(raw: &[u8]) -> Result<Array> {
     fn cast<const N: usize, T>(b: &[u8], f: impl Fn([u8; N]) -> T) -> Vec<T> {
         b.as_chunks::<N>().0.iter().map(|c| f(*c)).collect()
     }
-    let (data, n) = match &kind[1..] {
+    let (data, n) = match kind.get(1..).unwrap_or_default() {
         "f2" => (Data::F32(cast(body, |b| half::f16::from_le_bytes(b).to_f32())), body.len() / 2),
         "f4" => (Data::F32(cast(body, f32::from_le_bytes)), body.len() / 4),
         "f8" => (Data::F64(cast(body, f64::from_le_bytes)), body.len() / 8),
