@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
@@ -40,20 +40,26 @@ pub enum Device {
 
 static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 
+/// Windows 付属の DirectML.dll は古い。先に自分の方を読み込んでおくと、そちらが使われる。
+/// ONNX Runtime より前でないと効かないので、CPU で動かすときも読む（失敗しても CPU には影響しない）。
+fn load_directml(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        let dll = std::path::absolute(dir.join("DirectML.dll")).map_err(|e| e.to_string())?;
+        // SAFETY: 絶対パスの DLL を読むだけ。以後ずっと使うので解放しない
+        unsafe { LoadLibraryW(&windows::core::HSTRING::from(dll.as_os_str())) }.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn environment(dir: &Path, gpu: bool) -> Result<ort::environment::Environment> {
+    static DIRECTML: OnceLock<Result<(), String>> = OnceLock::new();
     let mut env = ENV.lock().unwrap();
+    if let (true, Err(e)) = (gpu, DIRECTML.get_or_init(|| load_directml(dir))) {
+        bail!("DirectML.dll を読み込めません: {e}");
+    }
     if env.is_none() {
-        // Windows 付属の DirectML.dll は古い。先に自分の方を読み込んでおくと、そちらが使われる
-        #[cfg(windows)]
-        if gpu {
-            // SAFETY: 絶対パスの DLL を読むだけ。以後ずっと使うので解放しない
-            unsafe {
-                use windows::Win32::System::LibraryLoader::LoadLibraryW;
-                let dll = std::path::absolute(dir.join("DirectML.dll"))?;
-                LoadLibraryW(&windows::core::HSTRING::from(dll.as_os_str()))
-                    .context("DirectML.dll を読み込めません")?;
-            }
-        }
         let made = ort::init_from(dir.join(super::setup::RUNTIME))
             .map_err(|e| {
                 anyhow!(
