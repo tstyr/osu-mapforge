@@ -116,7 +116,9 @@ def _map_rows(bm: Beatmap) -> list[tuple] | None:
                     end = (o.x + span[0], o.y + span[1])
         move = (0.0, 0.0) if prev_end is None else (o.x - prev_end[0], o.y - prev_end[1])
         gap = 4.0 if prev_end is None else (o.time - prev_time) / beat
-        rows.append((note_code(gap, kind, dur, slides), beat, move, span, mids, head, length, slides, curve, ctrl))
+        rows.append(
+            (note_code(gap, kind, dur, slides), beat, move, span, mids, head, length, slides, curve, ctrl)
+        )
         if o.kind == "slider" and slides % 2 and kind == 1:
             tail = (span[0] - mids[2][0], span[1] - mids[2][1])
             if math.hypot(*tail) > 1:

@@ -156,7 +156,9 @@ class Placer:
             turn = np.abs((jitter + math.pi) % math.tau - math.pi)
             total = base[:, None] + 0.35 * turn[None] + 0.6 * off + 1.2 * worst[:, None]
             total = total + np.where(over.max(-1) > 0, 50, 0)
-            total += self._crowding(notes, x.reshape(*x.shape[:2], lv, 5), y.reshape(*y.shape[:2], lv, 5), start)
+            total += self._crowding(
+                notes, x.reshape(*x.shape[:2], lv, 5), y.reshape(*y.shape[:2], lv, 5), start
+            )
             k = np.unravel_index(int(total.argmin()), total.shape)
             if best is None or total[k] < best[0]:
                 best = (float(total[k]), k[0], float(ang[k]), mirror)
@@ -204,7 +206,9 @@ class Placer:
         rng = self.rng
         if n.new_combo or rng.random() < 0.08:
             # まとまりごとに、流す・三角・四角・星・往復 のどれかを続ける
-            self.turn = float(rng.choice([0.45, 0.7, math.pi / 2, 2.09, 2.51, 2.95], p=[0.25, 0.2, 0.2, 0.15, 0.12, 0.08]))
+            self.turn = float(
+                rng.choice([0.45, 0.7, math.pi / 2, 2.09, 2.51, 2.95], p=[0.25, 0.2, 0.2, 0.15, 0.12, 0.08])
+            )
             self.sign = int(rng.choice([-1, 1]))
             if self.stars < 2.8:
                 self.turn = min(self.turn, 1.2)

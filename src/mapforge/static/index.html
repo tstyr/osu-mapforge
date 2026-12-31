@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mapforge</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%23ff8caa' stroke='%23262048' stroke-width='4'/></svg>">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main id="app" data-state="empty">
+  <section class="stage" aria-label="プレビュー">
+    <canvas id="field"></canvas>
+    <label class="drop" id="drop">
+      <input type="file" id="file" accept="audio/*,.mp3,.ogg,.wav,.flac,.m4a,.opus">
+      <span class="ring" aria-hidden="true">1</span>
+      <strong>曲をここに落とす</strong>
+      <span>クリックして選んでもOK。mp3、ogg、wav、flac、m4a に対応</span>
+    </label>
+    <div class="busy" id="busy" role="status" hidden><span id="busyText"></span></div>
+  </section>
+
+  <aside class="panel">
+    <header>
+      <input id="title" class="title" aria-label="曲名" placeholder="曲名" disabled>
+      <input id="artist" class="artist" aria-label="アーティスト" placeholder="アーティスト" disabled>
+    </header>
+
+    <fieldset id="timing" disabled>
+      <legend>拍</legend>
+      <div class="row">
+        <label class="num">BPM<input id="bpm" type="number" step="0.001" min="30" max="400"></label>
+        <button type="button" id="half" title="BPMを半分にする">÷2</button>
+        <button type="button" id="double" title="BPMを倍にする">×2</button>
+      </div>
+      <div class="row">
+        <label class="num">1拍目<input id="offset" type="number" step="1"></label>
+        <button type="button" id="earlier" title="5ms 早くする">−5</button>
+        <button type="button" id="later" title="5ms 遅くする">+5</button>
+        <button type="button" id="flip" title="表拍と裏拍を入れ替える">裏拍へ</button>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="metro">拍の音を鳴らす</label>
+        <label class="check"><input type="checkbox" id="triple">3連の曲</label>
+      </div>
+      <p class="hint" id="tempoNote"></p>
+    </fieldset>
+
+    <fieldset id="how" disabled>
+      <legend>作り方</legend>
+      <div class="engines" role="radiogroup">
+        <label><input type="radio" name="engine" value="style" checked><b>手本</b><span>人が作った譜面の形をつなぐ。数秒</span></label>
+        <label><input type="radio" name="engine" value="ai"><b>AI</b><span id="aiNote">AIが全部作る。1譜面に数分</span></label>
+        <label><input type="radio" name="engine" value="rule"><b>ルール</b><span>打点と図形だけで作る。素直な配置</span></label>
+      </div>
+      <div class="row" id="styleRow">
+        <label class="grow">手本<select id="style"></select></label>
+        <button type="button" id="learnOpen">増やす</button>
+      </div>
+      <div class="stars" id="stars" role="group" aria-label="難易度"></div>
+      <label class="slide">ノーツの量<input id="density" type="range" min="0.6" max="1.5" step="0.05" value="1"><output id="densityOut">標準</output></label>
+      <button type="button" class="go" id="make">譜面を作る</button>
+    </fieldset>
+    <p class="error" id="error" role="alert" hidden></p>
+  </aside>
+
+  <section class="score" id="score" hidden>
+    <div class="transport">
+      <button type="button" id="play" aria-label="再生">再生</button>
+      <span id="clock">0:00</span>
+      <label class="check"><input type="checkbox" id="hits" checked>叩く音</label>
+      <label class="slide small">曲の音量<input id="vol" type="range" min="0" max="1" step="0.05" value="0.6"></label>
+      <span class="info" id="info"></span>
+      <button type="button" id="redo" hidden>選んだ範囲を作り直す</button>
+      <a class="get" id="get" hidden>.osz を保存</a>
+    </div>
+    <div class="lanes"><div class="names" id="names"></div><canvas id="strip" tabindex="0" aria-label="曲全体の帯。クリックで移動、ドラッグで範囲を選択"></canvas></div>
+  </section>
+</main>
+
+<dialog id="learn">
+  <form method="dialog" id="learnForm">
+    <h2>好きな譜面を手本にする</h2>
+    <p>.osz か .osu を選ぶと、配置のくせを覚えます。10譜面以上あると形が偏りにくくなります。</p>
+    <label>名前<input id="learnName" required maxlength="40" placeholder="例: ジャンプ多め"></label>
+    <label>譜面<input id="learnFiles" type="file" multiple required accept=".osz,.osu"></label>
+    <p class="error" id="learnError" hidden></p>
+    <div class="row end"><button type="button" id="learnCancel">やめる</button><button class="go" id="learnGo">覚えさせる</button></div>
+  </form>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

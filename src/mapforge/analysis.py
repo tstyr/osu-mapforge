@@ -194,7 +194,9 @@ def _phase(f: Features, lo: int, hi: int, beat: float) -> tuple[float, float]:
     return float(grid[i]), float(s[i] / (hi - lo))
 
 
-STEADY_MIN = 0.9  # 実譜面では、テンポ一定の曲の 98% がこれを超える
+# 実譜面では、テンポ一定の曲の 97% がこの2つの条件の内側に入る
+STEADY_MIN = 0.9
+OFF_TEMPO_MAX = 0.15
 
 
 def estimate_tempo(f: Features, bpm: float | None = None, offset: float | None = None) -> Tempo:
@@ -206,7 +208,8 @@ def estimate_tempo(f: Features, bpm: float | None = None, offset: float | None =
     best, phase = cands[int(np.argmax(X @ TEMPO_W))]
     beat = 60 / best
     steady = steadiness(env, best)
-    if bpm is None and offset is None and steady < STEADY_MIN:
+    moving = steady < STEADY_MIN or _off_tempo(env, best) > OFF_TEMPO_MAX
+    if bpm is None and offset is None and moving:
         tracked = _track_variable(f, env)
         if tracked is not None:
             return Tempo(tracked, steady)
@@ -225,6 +228,13 @@ def steadiness(env: np.ndarray, bpm: float) -> float:
         z.append([np.sum(x * np.exp(-2j * np.pi * t * bpm / 60 * k)) for k in (2, 4)])
     z = np.array(z)
     return float((np.abs(z.sum(0)) / (np.abs(z).sum(0) + 1e-9)).max())
+
+
+def _off_tempo(env: np.ndarray, bpm: float) -> float:
+    """別のテンポのほうがよく合う時間の割合。途中で曲の速さが切り替わると大きくなる。"""
+    top = _local_score(env, np.geomspace(70, 240, 480), 8.0, 2.0).max(1)
+    near = [_local_score(env, np.array([bpm * r]), 8.0, 2.0)[:, 0] for r in (0.5, 1, 2) if 50 < bpm * r < 330]
+    return float((np.max(near, 0) < 0.7 * top).mean())
 
 
 def _grid(f: Features, bpm: float, phase: float) -> np.ndarray:
@@ -327,7 +337,9 @@ def _piecewise(beats: np.ndarray, penalty: float = 0.0035, min_len: int = 8) -> 
     return out
 
 
-def _candidates(f: Features, env: np.ndarray, bpm: float | None, offset: float | None) -> list[tuple[float, float]]:
+def _candidates(
+    f: Features, env: np.ndarray, bpm: float | None, offset: float | None
+) -> list[tuple[float, float]]:
     """(BPM, 拍の位置) の候補。倍・半分のテンポと裏拍も含める。"""
     if bpm is None:
         grid = np.geomspace(55, 300, 1700)
@@ -407,7 +419,3 @@ TEMPO_W = np.array(
     + [-0.204, 0.146, 0.354, 0.224, 0.251, 0.27, 0.121, 0.163, 0.773, -1.142, -0.877]
 )
 BAR_W = np.array([2.013, -0.065, 0.369, -0.961, 2.111, 1.075, 0.901, 0.291])
-
-
-def smooth(x: np.ndarray, seconds: float) -> np.ndarray:
-    return gaussian_filter1d(x, seconds * FPS)

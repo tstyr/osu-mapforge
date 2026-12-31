@@ -363,7 +363,9 @@ def _arc(a, b, c) -> list[tuple[float, float]]:
     ccw = (tb - t0) % math.tau < (t1 - t0) % math.tau
     sweep = (t1 - t0) % math.tau if ccw else -((t0 - t1) % math.tau)
     n = max(8, int(abs(sweep) * r / 6))
-    return [(ux + r * math.cos(t0 + sweep * i / n), uy + r * math.sin(t0 + sweep * i / n)) for i in range(n + 1)]
+    return [
+        (ux + r * math.cos(t0 + sweep * i / n), uy + r * math.sin(t0 + sweep * i / n)) for i in range(n + 1)
+    ]
 
 
 def _resample(p: list[tuple[float, float]], length: float, step: float) -> list[tuple[float, float]]:
@@ -432,11 +434,14 @@ def write_osz(path: Path, maps: list[Beatmap], files: dict[str, Path]) -> Path:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for name, src in files.items():
             z.write(src, name)
-        for m in maps:
-            z.writestr(safe_name(f"{m.artist} - {m.title} ({m.creator}) [{m.version}]") + ".osu", m.dumps())
+        for m in maps:  # 中のファイル名は、文字化けしないよう英数字だけにする
+            name = f"{_ascii(m.artist)} - {_ascii(m.title)} ({_ascii(m.creator)}) [{_ascii(m.version)}]"
+            z.writestr(safe_name(name) + ".osu", m.dumps())
     return path
 
 
 def read_osz(path: Path) -> list[Beatmap]:
     with zipfile.ZipFile(path) as z:
-        return [parse(z.read(n).decode("utf-8", "replace")) for n in z.namelist() if n.lower().endswith(".osu")]
+        return [
+            parse(z.read(n).decode("utf-8", "replace")) for n in z.namelist() if n.lower().endswith(".osu")
+        ]

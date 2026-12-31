@@ -24,7 +24,10 @@ def load(path: str | Path, sr: int = SR) -> np.ndarray:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
-    raw = run_ffmpeg(["-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], "音声を読めません")
+    raw = run_ffmpeg(
+        ["-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+        "音声として読めないファイルです。別の形式で試してください\n詳細",
+    )
     y = np.frombuffer(raw, np.float32).copy()
     if len(y) < sr * 5:
         raise ValueError("曲が短すぎます（5秒以上必要です）")

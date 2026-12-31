@@ -2,49 +2,31 @@
 
 from __future__ import annotations
 
-import json
-import pickle
 from multiprocessing import Pool
-from pathlib import Path
 
 import numpy as np
+from reference import ROOT, features, maps, tracks
 
-from mapforge import audio, rhythm
-from mapforge.analysis import extract
-from mapforge.osufile import parse
-
-ROOT = Path(__file__).resolve().parents[1] / ".local"
+from mapforge import rhythm
 
 
-def features(j: Path):
-    """特徴量は .local/cache に残す。analysis.extract を変えたらキャッシュを消すこと。"""
-    c = ROOT / "cache" / f"{j.stem}.pkl"
-    if c.exists():
-        return pickle.loads(c.read_bytes())
-    f = extract(audio.load(j.with_suffix(".opus")))
-    c.parent.mkdir(parents=True, exist_ok=True)
-    c.write_bytes(pickle.dumps(f))
-    return f
-
-
-def one(j: Path):
+def one(j):
     f = features(j)
     out = []
-    for m in json.loads(j.read_text("utf-8")):
-        r = rhythm.labels_from_map(parse(m["content"]))
-        if r is None or r[2] < 0.9 or not 0.8 < m["stars"] < 9:
+    for stars, b in maps(j):
+        r = rhythm.labels_from_map(b)
+        if r is None or r[2] < 0.9 or not 0.8 < stars < 9:
             continue
         g, lab, _ = r
-        X = rhythm.static_inputs(f, g, m["stars"])
+        X = rhythm.static_inputs(f, g, stars)
         dens = rhythm.is_hit(lab).sum() / max(1.0, g.times[-1] - g.times[0])
-        out.append((X.astype(np.float16), lab, m["stars"], dens))
+        out.append((X.astype(np.float16), lab, stars, dens))
     return out
 
 
 if __name__ == "__main__":
-    files = sorted((ROOT / "ref" / "tracks").glob("*.json"))
     with Pool(6) as p:
-        rows = p.map(one, files, chunksize=4)
+        rows = p.map(one, tracks(), chunksize=4)
     X, Y, song, mid, meta = [], [], [], [], []
     for s, r in enumerate(rows):
         for x, y, stars, dens in r:

@@ -60,7 +60,9 @@ if __name__ == "__main__":
     first = np.flatnonzero(np.r_[True, mid[1:] != mid[:-1]])
     last = np.r_[first[1:], len(mid)]
     held = z["song"][first] % 5 == 0
-    starts = [torch.arange(a, b - CROP, device=dev) for a, b, h in zip(first, last, held) if not h and b - a > CROP]
+    starts = [
+        torch.arange(a, b - CROP, device=dev) for a, b, h in zip(first, last, held) if not h and b - a > CROP
+    ]
     starts = torch.cat(starts)
     net = Net(X.shape[1]).to(dev)
     opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=0.03)

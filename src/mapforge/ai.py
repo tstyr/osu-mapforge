@@ -36,7 +36,11 @@ def _python() -> Path:
 
 
 def ready() -> bool:
-    return _python().is_file() and (home() / "mapperatorinator" / "inference.py").is_file() and (home() / "ai-ready").is_file()
+    return (
+        _python().is_file()
+        and (home() / "mapperatorinator" / "inference.py").is_file()
+        and (home() / "ai-ready").is_file()
+    )
 
 
 def _env() -> dict[str, str]:
@@ -52,7 +56,14 @@ def _env() -> dict[str, str]:
 def setup(log: Log = print) -> None:
     """AI用の環境一式を用意する。合計およそ 7GB。途中で止まっても再実行で続きから。"""
     uv = shutil.which("uv") or next(
-        iter(sorted(Path(os.environ.get("LOCALAPPDATA", "")).glob("Microsoft/WinGet/Packages/astral-sh.uv*/uv.exe"))), None
+        iter(
+            sorted(
+                Path(os.environ.get("LOCALAPPDATA", "")).glob(
+                    "Microsoft/WinGet/Packages/astral-sh.uv*/uv.exe"
+                )
+            )
+        ),
+        None,
     )
     if not uv:
         raise RuntimeError("uv が必要です: winget install astral-sh.uv")
@@ -76,7 +87,17 @@ def setup(log: Log = print) -> None:
     # cu126 は GTX 10 シリーズ (Pascal) も動く最後の系統
     index = "https://download.pytorch.org/whl/" + ("cu126" if shutil.which("nvidia-smi") else "cpu")
     log("PyTorch と依存ライブラリを入れます（数分〜十数分）")
-    run(uv, "pip", "install", "--python", _python(), "torch==2.10.0", "torchaudio==2.10.0", "--index-url", index)
+    run(
+        uv,
+        "pip",
+        "install",
+        "--python",
+        _python(),
+        "torch==2.10.0",
+        "torchaudio==2.10.0",
+        "--index-url",
+        index,
+    )
     req = root / "ai-req.txt"
     lines = (repo / "requirements.txt").read_text("utf-8").splitlines()
     req.write_text("\n".join(x for x in lines if not x.lower().startswith(SKIP)), "utf-8")
@@ -100,11 +121,13 @@ def _precision() -> list[str]:
     return [f"precision={kind}", "fast_decoder_loop=true"]
 
 
-def make_map(song: Song, stars: float, seed: int = 1, log: Log = lambda s: None, **kw) -> Result:
+def make_map(
+    song: Song, stars: float, seed: int = 1, log: Log = lambda s: None, retry: bool = True, **kw
+) -> Result:
     """AI は★をきっちり守らないので、0.4 以上ずれたら指示をずらして1回だけやり直す。"""
     first = _generate(song, stars, stars, seed, log, **kw)
     miss = stars - first.stars
-    if abs(miss) < 0.4:
+    if abs(miss) < 0.4 or not retry:
         return first
     log(f"★{first.stars:.2f} になったので、指示を変えてもう一度作ります")
     second = _generate(song, stars, min(10.0, max(1.0, stars + miss)), seed, log, **kw)
@@ -122,7 +145,9 @@ def _generate(
     work.mkdir(parents=True)
     try:
         wav = work / "audio.wav"
-        run_ffmpeg(["-y", "-i", str(song.path), "-vn", "-ac", "1", "-ar", "44100", str(wav)], "音声を変換できません")
+        run_ffmpeg(
+            ["-y", "-i", str(song.path), "-vn", "-ac", "1", "-ar", "44100", str(wav)], "音声を変換できません"
+        )
         guide = timing_shell(song, stars, Options())
         guide.audio_filename = "audio.wav"
         guide.timing = [p for p in guide.timing if p.uninherited]

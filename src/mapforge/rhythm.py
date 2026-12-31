@@ -120,15 +120,31 @@ def min_gap_ticks(g: Grid, stars: float) -> int:
     return max(1, int(np.ceil(gap / (float(np.median(g.beat)) / g.div) - 1e-6)))
 
 
-def pick(score: np.ndarray, want: int, gap: int) -> np.ndarray:
-    """点の高い順に、gap 目盛り以上あけて want 個選ぶ。"""
+def pick(score: np.ndarray, want: int, gap: int, block: int = 0) -> np.ndarray:
+    """点の高い順に、gap 目盛り以上あけて want 個選ぶ。
+
+    block を渡すと、その長さの区間ごとに平均の4割を先に確保する。静かな所が長く空くのを防ぐため。
+    """
     chosen = np.zeros(len(score), bool)
-    for i in np.argsort(-score, kind="stable"):
-        if want <= 0 or not np.isfinite(score[i]):
-            break
-        if not chosen[max(0, i - gap + 1) : i + gap].any():
-            chosen[i] = True
-            want -= 1
+
+    def take(order: np.ndarray, n: int) -> int:
+        got = 0
+        for i in order:
+            if got >= n or not np.isfinite(score[i]):
+                break
+            if not chosen[max(0, i - gap + 1) : i + gap].any():
+                chosen[i] = True
+                got += 1
+        return got
+
+    if block:
+        usable = np.isfinite(score)
+        rate = 0.4 * want / max(1, usable.sum())
+        for a in range(0, len(score), block):
+            part = np.arange(a, min(a + block, len(score)))
+            order = part[np.argsort(-score[part], kind="stable")]
+            want -= take(order, round(rate * usable[part].sum()))
+    take(np.argsort(-score, kind="stable"), want)
     return chosen
 
 
@@ -151,7 +167,7 @@ class Listener:
 
     def choose(self, count: int, active: np.ndarray | None = None) -> np.ndarray:
         s = self.hit if active is None else np.where(active, self.hit, -np.inf)
-        return pick(s, count, min_gap_ticks(self.g, self.stars))
+        return pick(s, count, min_gap_ticks(self.g, self.stars), 8 * self.g.div)
 
     def label(
         self, hits: np.ndarray, rng: np.random.Generator, slider_bias: float = 0.0, temperature: float = 0.4,
@@ -195,9 +211,7 @@ def target_density(stars: float) -> float:
 DENSITY_A, DENSITY_B = -0.2, 0.786
 
 
-def by_rules(
-    f: Features, g: Grid, stars: float, count: int, active: np.ndarray | None = None
-) -> np.ndarray:
+def by_rules(f: Features, g: Grid, stars: float, count: int, active: np.ndarray | None = None) -> np.ndarray:
     """学習なし。打点の強さと拍の重みだけで選ぶ。"""
     x = tick_features(f, g)
     onset = 0.9 * x[:, 0] + 0.7 * x[:, 1] + 1.0 * x[:, 2] + 0.5 * x[:, 3]
@@ -207,7 +221,7 @@ def by_rules(
     s = onset + metric + 0.8 * x[:, 5]
     if active is not None:
         s = np.where(active, s, -np.inf)
-    chosen = pick(s, count, min_gap_ticks(g, stars))
+    chosen = pick(s, count, min_gap_ticks(g, stars), 8 * g.div)
     out = np.where(chosen, CIRCLE, NONE).astype(np.int8)
     # 間が 1/2 拍以上あき、音が伸びている所はスライダーでつなぐ
     idx = np.flatnonzero(chosen)

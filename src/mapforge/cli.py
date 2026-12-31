@@ -43,13 +43,17 @@ def cmd_make(a: argparse.Namespace) -> None:
     print("曲を解析しています…")
     song = generate.analyze(a.audio, a.bpm, a.offset, a.title, a.artist, a.div)
     t = song.tempo
-    print(f"BPM {t.bpm:.3f}  1拍目 {t.segments[0].time * 1000:.0f}ms  テンポ区間 {len(t.segments)}  1拍を{song.div}分割")
+    print(
+        f"BPM {t.bpm:.3f}  1拍目 {t.segments[0].time * 1000:.0f}ms  テンポ区間 {len(t.segments)}  1拍を{song.div}分割"
+    )
     st = style.Style.load(paths.find_style(a.style)) if a.engine == "style" else None
     opt = generate.Options(engine=a.engine, style=st, seed=a.seed, density=a.density)
     results = []
     for x in a.stars or list(generate.PRESETS.values()):
         r = build_one(song, x, a.engine, opt, lambda s: print("  " + s) if a.verbose else None)
-        print(f"[{r.beatmap.version}] ★{r.stars:.2f}（目標 {x}） {len(r.beatmap.objects)} ノーツ  最大 {check.max_pp(r.beatmap):.0f}pp 相当")
+        print(
+            f"[{r.beatmap.version}] ★{r.stars:.2f}（目標 {x}） {len(r.beatmap.objects)} ノーツ  最大 {check.max_pp(r.beatmap):.0f}pp 相当"
+        )
         for p in r.issues[:5]:
             print("  注意:", p)
         results.append(r)

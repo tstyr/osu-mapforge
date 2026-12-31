@@ -167,7 +167,11 @@ def make_map(song: Song, stars: float, opt: Options, log: Callable[[str], None] 
     listener = rhythm.Listener(f, g, stars) if learned else None
     share = opt.slider
     if share is None:
-        share = opt.style.slider_share(stars) if learned and opt.style else float(np.interp(stars, [1.5, 3, 5, 7], [0.57, 0.49, 0.42, 0.38]))
+        share = (
+            opt.style.slider_share(stars)
+            if learned and opt.style
+            else float(np.interp(stars, [1.5, 3, 5, 7], [0.57, 0.49, 0.42, 0.38]))
+        )
     energy = energy_curve(song, g)
     base = max(0.4, rhythm.target_density(stars)) * seconds * opt.density
 
@@ -186,7 +190,14 @@ def make_map(song: Song, stars: float, opt: Options, log: Callable[[str], None] 
             shell = timing_shell(song, stars, opt)
             cached = (density, to_notes(labels, g, song, shell, stars, energy), shell)
         _, notes, shell = cached
-        placer = Placer(notes, stars, shell.cs, spread, np.random.default_rng(opt.seed + 1), opt.style if learned else None)
+        placer = Placer(
+            notes,
+            stars,
+            shell.cs,
+            spread,
+            np.random.default_rng(opt.seed + 1),
+            opt.style if learned else None,
+        )
         bm = replace(shell, objects=placer.run())
         _breaks(bm)
         got = check.stars(bm)
@@ -226,14 +237,18 @@ def timing_shell(song: Song, stars: float, opt: Options) -> Beatmap:
         bm.timing.append(TimingPoint(t * 1000, s.beat_length * 1000, song.tempo.meter))
     for a, b in song.kiai:
         for t, on in ((a, True), (b, False)):
-            bm.timing.append(TimingPoint(round(t * 1000), -100, song.tempo.meter, 2, 70 if on else 60, False, on))
+            bm.timing.append(
+                TimingPoint(round(t * 1000), -100, song.tempo.meter, 2, 70 if on else 60, False, on)
+            )
     bm.timing.sort(key=lambda p: (p.time, not p.uninherited))
     peak = song.kiai[0][0] if song.kiai else first.time + (song.end - first.time) * 0.4
     bm.preview_time = round(peak * 1000)
     return bm
 
 
-def _slider_match(m: rhythm.Listener, hits: np.ndarray, seed: int, share: float, act: np.ndarray) -> np.ndarray:
+def _slider_match(
+    m: rhythm.Listener, hits: np.ndarray, seed: int, share: float, act: np.ndarray
+) -> np.ndarray:
     """スライダー率が狙いに近づくように偏りを探す。"""
     lo, hi, best = -4.0, 4.0, None
     for _ in range(5):
@@ -297,7 +312,7 @@ def to_notes(
                 n.kind, n.slides, n.duration, n.px, j = "circle", 1, 0.0, 0.0, i
         combo = (i + bar0) // span_ticks
         rested = prev_end is None or t - prev_end > beat * 3
-        n.new_combo = rested or combo != last_combo
+        n.new_combo = bool(rested or combo != last_combo)
         last_combo = combo
         # 効果音: 2・4拍目に手拍子、サビ頭にシンバル
         for k in range(n.slides + 1 if n.kind == "slider" else 1):
@@ -323,9 +338,8 @@ def _breaks(bm: Beatmap) -> None:
     ]
 
 
-def redo_section(song: Song, old: Result, start_ms: float, end_ms: float, opt: Options) -> Result:
-    """start..end だけを別の乱数で作り直し、残りはそのまま使う。"""
-    new = make_map(song, old.target, opt)
+def splice(song: Song, old: Result, new: Result, start_ms: float, end_ms: float) -> Result:
+    """start..end だけ new に差し替え、残りは old のまま使う。"""
     keep = [o for o in old.beatmap.objects if o.end < start_ms or o.time > end_ms]
     fresh = [o for o in new.beatmap.objects if o.time >= start_ms and o.end <= end_ms]
     merged: list[HitObject] = []
@@ -334,4 +348,6 @@ def redo_section(song: Song, old: Result, start_ms: float, end_ms: float, opt: O
             merged.append(o)
     bm = replace(old.beatmap, objects=merged)
     _breaks(bm)
-    return Result(bm, check.stars(bm), old.target, check.problems(bm, song.features.duration * 1000), new.borrowed)
+    return Result(
+        bm, check.stars(bm), old.target, check.problems(bm, song.features.duration * 1000), new.borrowed
+    )
