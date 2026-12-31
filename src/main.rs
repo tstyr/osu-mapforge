@@ -1,1 +1,215 @@
-fn main(){}
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use mapforge::ai::{self, Device};
+use mapforge::generate::{Engine, Hints, Options, PRESETS};
+use mapforge::project::{Maker, Project};
+use mapforge::style::Style;
+use mapforge::{check, paths, web};
+
+/// 好きな曲から osu! の譜面を作る。何も付けずに起動すると、ブラウザの画面が開きます。
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// ブラウザの画面を開く
+    Ui {
+        #[arg(long, default_value_t = 7270)]
+        port: u16,
+        /// ブラウザを自動で開かない
+        #[arg(long)]
+        no_open: bool,
+        #[command(flatten)]
+        on: Where,
+    },
+    /// 曲から .osz を作る
+    Make(Make),
+    /// 好きな譜面 (.osz / .osu / フォルダ) を手本にする。省略すると osu! の Songs フォルダを使う
+    Learn {
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value = "default")]
+        name: String,
+    },
+    /// AIを使えるようにする（約 0.9GB をダウンロード）
+    AiSetup,
+    /// 使えるGPUを表示する
+    Gpus,
+}
+
+#[derive(Args)]
+struct Where {
+    /// AIに使うGPUの番号（mapforge gpus で確認）。省略すると専用メモリが最も多いもの
+    #[arg(long)]
+    gpu: Option<i32>,
+    /// AIをCPUで動かす
+    #[arg(long, conflicts_with = "gpu")]
+    cpu: bool,
+}
+
+impl Where {
+    fn device(&self) -> Device {
+        match self.gpu {
+            Some(id) => Device::Gpu(id),
+            None if self.cpu => Device::Cpu,
+            None => Device::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum How {
+    /// A: ルールだけ
+    Rule,
+    /// B: 手本＋学習リズム
+    Style,
+    /// C: AI
+    Ai,
+}
+
+#[derive(Args)]
+struct Make {
+    audio: PathBuf,
+    /// 目標の★。省略すると Easy〜Extra の5つ
+    #[arg(long, num_args = 1..)]
+    stars: Vec<f64>,
+    #[arg(long, value_enum, default_value = "style")]
+    engine: How,
+    /// 手本の名前か .npz のパス
+    #[arg(long, default_value = "default")]
+    style: String,
+    #[arg(long)]
+    bpm: Option<f64>,
+    /// 1拍目の位置 (ms)
+    #[arg(long, allow_negative_numbers = true)]
+    offset: Option<f64>,
+    /// 1拍の分割
+    #[arg(long, value_parser = ["3", "4"])]
+    div: Option<String>,
+    /// ノーツの量の倍率
+    #[arg(long, default_value_t = 1.0)]
+    density: f64,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    artist: Option<String>,
+    /// 出力先のフォルダか .osz の名前
+    #[arg(long, default_value = "out")]
+    out: PathBuf,
+    /// 途中経過も表示する
+    #[arg(short, long)]
+    verbose: bool,
+    #[command(flatten)]
+    on: Where,
+}
+
+fn make(a: Make) -> Result<()> {
+    println!("曲を解析しています…");
+    let hints = Hints { bpm: a.bpm, offset_ms: a.offset, div: a.div.and_then(|d| d.parse().ok()) };
+    let mut p = Project::open(&a.audio, hints)?;
+    p.song.title = a.title.unwrap_or(p.song.title);
+    p.song.artist = a.artist.unwrap_or(p.song.artist);
+    let t = &p.song.tempo;
+    println!(
+        "BPM {:.3}  1拍目 {:.0}ms  テンポ区間 {}  1拍を{}分割",
+        t.bpm(),
+        t.segments[0].time * 1000.0,
+        t.segments.len(),
+        p.song.div
+    );
+    let engine = match a.engine {
+        How::Rule => Engine::Rule,
+        How::Style => Engine::Style,
+        How::Ai => Engine::Ai,
+    };
+    let mut style = None;
+    if engine == Engine::Style {
+        style = paths::find_style(&a.style)?.map(|f| Style::load(&f)).transpose()?.map(Arc::new);
+        if style.is_none() {
+            println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
+        }
+    }
+    let opt = Options { engine, style, seed: a.seed, density: a.density, ..Default::default() };
+    let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
+    let mut maker = Maker::new(a.on.device(), Arc::default());
+    let mut made = vec![];
+    let show = a.verbose || engine == Engine::Ai;
+    for x in stars {
+        let m = maker.make(&p, x, &opt, &|s| {
+            if show {
+                println!("  {s}");
+            }
+        })?;
+        let b = &m.beatmap;
+        println!(
+            "[{}] ★{:.2}（目標 {x}） {} ノーツ  最大 {:.0}pp 相当",
+            b.version,
+            m.stars,
+            b.objects.len(),
+            check::max_pp(b)?
+        );
+        m.issues.iter().take(5).for_each(|i| println!("  注意: {i}"));
+        made.push(m);
+    }
+    let (name, bytes) = p.package(&made)?;
+    let to = if a.out.extension().is_some_and(|e| e == "osz") { a.out } else { a.out.join(name) };
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&to, bytes)?;
+    println!("完成: {}", to.display());
+    Ok(())
+}
+
+fn main() {
+    let say = |s: &str| println!("{s}");
+    let run = || -> Result<()> {
+        match Cli::parse().cmd {
+            None => web::serve(7270, true, Device::Auto),
+            Some(Cmd::Ui { port, no_open, on }) => web::serve(port, !no_open, on.device()),
+            Some(Cmd::Make(a)) => make(a),
+            Some(Cmd::Learn { mut paths, name }) => {
+                if paths.is_empty() {
+                    let songs = paths::osu_songs();
+                    paths.push(songs.ok_or_else(|| {
+                        anyhow::anyhow!("osu! の Songs フォルダが見つかりません。フォルダを指定してください")
+                    })?);
+                }
+                let name = mapforge::osufile::safe_name(&name);
+                let s = web::learn_from(&paths, &name, &say)?;
+                println!("{} 譜面 / {} ノーツを「{name}」として覚えました", s.maps(), s.len());
+                Ok(())
+            }
+            Some(Cmd::AiSetup) => ai::setup::setup(&say),
+            Some(Cmd::Gpus) => {
+                let all = ai::gpu::list();
+                let best = ai::gpu::best(&all).map(|g| g.id);
+                if all.is_empty() {
+                    println!("使えるGPUが見つかりません（AIはCPUで動きます）");
+                }
+                for g in &all {
+                    let mark = if Some(g.id) == best { "  ← 自動で選ばれます" } else { "" };
+                    println!("{}: {}  専用 {}MB / 共有 {}MB{mark}", g.id, g.name, g.vram, g.shared);
+                }
+                Ok(())
+            }
+        }
+    };
+    if let Err(e) = run() {
+        eprintln!("エラー: {e:#}");
+        if std::env::args().len() == 1 {
+            // ダブルクリックで起動したとき、読む前に窓が閉じないように待つ
+            eprintln!("Enter を押すと閉じます");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(1);
+    }
+}

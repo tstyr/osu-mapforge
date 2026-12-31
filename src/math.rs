@@ -73,7 +73,8 @@ pub fn gaussian(x: &[f32], sigma: f64) -> Vec<f32> {
     let total: f64 = w.iter().sum();
     (0..x.len() as isize)
         .map(|i| {
-            (w.iter().zip(-r..=r).map(|(w, k)| w * x[reflect(i + k, x.len())] as f64).sum::<f64>() / total) as f32
+            (w.iter().zip(-r..=r).map(|(w, k)| w * x[reflect(i + k, x.len())] as f64).sum::<f64>() / total)
+                as f32
         })
         .collect()
 }

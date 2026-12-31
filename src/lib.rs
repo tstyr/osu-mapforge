@@ -10,5 +10,7 @@ pub mod npz;
 pub mod osufile;
 pub mod paths;
 mod placement;
+pub mod project;
 pub mod rhythm;
 pub mod style;
+pub mod web;

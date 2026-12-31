@@ -35,15 +35,17 @@ fn codecs() -> &'static CodecRegistry {
 }
 
 pub fn decode(path: &Path) -> Result<Audio> {
-    let file = std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
     let what = "音声として読めないファイルです。mp3 / ogg / wav / flac / m4a / opus で試してください";
     let mut hint = Hint::new();
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(e);
     }
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut format =
-        symphonia::default::get_probe().probe(&hint, mss, Default::default(), Default::default()).context(what)?;
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, Default::default(), Default::default())
+        .context(what)?;
     let container = format.format_info().short_name;
     let track = format.default_track(TrackType::Audio).context(what)?;
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).context(what)?;
@@ -127,12 +129,14 @@ impl Audio {
         if let Some(ext) = self.as_is {
             return Ok((format!("audio.{ext}"), std::fs::read(src)?));
         }
-        let ch: Vec<Vec<f32>> = self
-            .channels
-            .iter()
-            .take(2)
-            .map(|c| if matches!(self.rate, 44100 | 48000) { c.clone() } else { resample(c, self.rate, 44100) })
-            .collect();
+        let ch: Vec<Vec<f32>> =
+            self.channels
+                .iter()
+                .take(2)
+                .map(|c| {
+                    if matches!(self.rate, 44100 | 48000) { c.clone() } else { resample(c, self.rate, 44100) }
+                })
+                .collect();
         let rate = if self.rate == 48000 { 48000 } else { 44100 };
         let mut out = vec![];
         let mut enc = vorbis_rs::VorbisEncoderBuilder::new(
@@ -140,7 +144,9 @@ impl Audio {
             NonZeroU8::new(ch.len() as u8).unwrap(),
             &mut out,
         )?
-        .bitrate_management_strategy(vorbis_rs::VorbisBitrateManagementStrategy::QualityVbr { target_quality: 0.6 })
+        .bitrate_management_strategy(vorbis_rs::VorbisBitrateManagementStrategy::QualityVbr {
+            target_quality: 0.6,
+        })
         .build()?;
         for s in (0..ch[0].len()).step_by(4096) {
             let e = (s + 4096).min(ch[0].len());

@@ -200,8 +200,7 @@ impl<'a> Placer<'a> {
                 let len = st.length[at + k] as f64;
                 if len > 0.0 { notes[k].px / len.max(1.0) } else { 0.0 }
             };
-            let worst =
-                (0..lv).map(ratio).filter(|r| *r > 0.0).map(|r| r.ln().abs()).fold(0.0, f64::max);
+            let worst = (0..lv).map(ratio).filter(|r| *r > 0.0).map(|r| r.ln().abs()).fold(0.0, f64::max);
             if worst >= 0.75 {
                 continue;
             }
@@ -248,7 +247,9 @@ impl<'a> Placer<'a> {
                 }
             }
         }
-        let Some((_, at, angle, mirror)) = best else { return 0 };
+        let Some((_, at, angle, mirror)) = best else {
+            return 0;
+        };
         let (s, c) = angle.sin_cos();
         let turn = |v: [f32; 2], r: f64| {
             let (x, y) = (v[0] as f64 * r, v[1] as f64 * r * mirror);
@@ -314,7 +315,11 @@ impl<'a> Placer<'a> {
         let mut options: Vec<(f64, P, f64)> = vec![];
         for scale in [1.0, 0.75, 0.5] {
             for k in -12..=12i32 {
-                let dev = if k == 0 { 0.0 } else { (0.2 + (PI - 0.2) * (k.abs() - 1) as f64 / 11.0) * k.signum() as f64 };
+                let dev = if k == 0 {
+                    0.0
+                } else {
+                    (0.2 + (PI - 0.2) * (k.abs() - 1) as f64 / 11.0) * k.signum() as f64
+                };
                 let h = self.heading + self.sign * turn + dev;
                 let p = (self.pos.0 + d * scale * h.cos(), self.pos.1 + d * scale * h.sin());
                 if !inside(p, MARGIN) {

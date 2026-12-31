@@ -45,10 +45,12 @@ pub fn extract(y: &[f32]) -> Features {
     let mut pad = vec![0.0f32; y.len() + WIN];
     pad[WIN / 2..WIN / 2 + y.len()].copy_from_slice(y);
     let n = 1 + (pad.len() - WIN) / HOP;
-    let window: Vec<f32> = (0..WIN).map(|i| (0.5 - 0.5 * (TAU * i as f64 / WIN as f64).cos()) as f32).collect();
+    let window: Vec<f32> =
+        (0..WIN).map(|i| (0.5 - 0.5 * (TAU * i as f64 / WIN as f64).cos()) as f32).collect();
     let bins = WIN / 2 + 1;
     let freq = |i: usize| i as f64 * SR as f64 / WIN as f64;
-    let edges: Vec<f64> = (0..=MELS).map(|i| 30.0 * (10000.0f64 / 30.0).powf(i as f64 / MELS as f64)).collect();
+    let edges: Vec<f64> =
+        (0..=MELS).map(|i| 30.0 * (10000.0f64 / 30.0).powf(i as f64 / MELS as f64)).collect();
     let mel_bins: Vec<Vec<usize>> = edges
         .windows(2)
         .map(|e| {
@@ -327,10 +329,12 @@ pub fn estimate_tempo(f: &Features, bpm: Option<f64>, offset: Option<f64>) -> Te
     let (best, at) = cands[argmax(&score)];
     let beat = 60.0 / best;
     let steady = steadiness(&env, best);
-    if bpm.is_none() && offset.is_none() && (steady < STEADY_MIN || off_tempo(&env, best) > OFF_TEMPO_MAX) {
-        if let Some(segments) = track_variable(f, &env, &peaks) {
-            return Tempo { segments, steady };
-        }
+    if bpm.is_none()
+        && offset.is_none()
+        && (steady < STEADY_MIN || off_tempo(&env, best) > OFF_TEMPO_MAX)
+        && let Some(segments) = track_variable(f, &env, &peaks)
+    {
+        return Tempo { segments, steady };
     }
     // 指定された位置は小節の頭とみなす
     let time = offset.unwrap_or_else(|| downbeat(f, at, beat));
@@ -354,7 +358,8 @@ fn steadiness(env: &[f32], bpm: f64) -> f64 {
 
 /// 別のテンポのほうがよく合う時間の割合。途中で曲の速さが切り替わると大きくなる。
 fn off_tempo(env: &[f32], bpm: f64) -> f64 {
-    let near: Vec<f64> = [0.5, 1.0, 2.0].iter().map(|r| bpm * r).filter(|b| *b > 50.0 && *b < 330.0).collect();
+    let near: Vec<f64> =
+        [0.5, 1.0, 2.0].iter().map(|r| bpm * r).filter(|b| *b > 50.0 && *b < 330.0).collect();
     let mut all = geomspace(70.0, 240.0, 480);
     all.extend(&near);
     let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
@@ -373,8 +378,9 @@ fn candidates(env: &[f32], low: &[f32], bpm: Option<f64>, offset: Option<f64>) -
         None => {
             let grid = geomspace(55.0, 300.0, 1700);
             let rows = local_score(env, &grid, 12.0, 2.0);
-            let total: Vec<f64> =
-                (0..grid.len()).map(|i| rows.iter().map(|r| r[i]).sum::<f64>() * prior(grid[i]).sqrt()).collect();
+            let total: Vec<f64> = (0..grid.len())
+                .map(|i| rows.iter().map(|r| r[i]).sum::<f64>() * prior(grid[i]).sqrt())
+                .collect();
             let fine = Refiner::new(env);
             let base = fine.run(grid[argmax(&total)], 0.012);
             [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0]
@@ -488,7 +494,9 @@ fn bar_features(f: &Features, times: &[f64]) -> [[f64; 8]; METER] {
     let k = (FPS * 0.35) as usize;
     rows.push(change(&f.chroma, 3));
     rows.push(change(&f.timbre, 3));
-    rows.push(idx.iter().map(|&i| (f.loud[(i + k).min(n - 1)] - f.loud[i.saturating_sub(k)]) as f64).collect());
+    rows.push(
+        idx.iter().map(|&i| (f.loud[(i + k).min(n - 1)] - f.loud[i.saturating_sub(k)]) as f64).collect(),
+    );
     rows.push(change(&f.chroma, 9));
     let mut out = [[0.0; 8]; METER];
     for (j, r) in rows.iter().enumerate() {

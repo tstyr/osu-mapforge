@@ -165,6 +165,8 @@ pub enum Engine {
     Rule,
     /// B: 学習したリズム + 手本の形
     Style,
+    /// C: AIモデル（`ai::make_map` が作る）
+    Ai,
 }
 
 #[derive(Clone)]
@@ -181,7 +183,14 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { engine: Engine::Style, style: None, seed: 1, density: 1.0, slider: None, creator: "mapforge".into() }
+        Self {
+            engine: Engine::Style,
+            style: None,
+            seed: 1,
+            density: 1.0,
+            slider: None,
+            creator: "mapforge".into(),
+        }
     }
 }
 
@@ -193,6 +202,8 @@ pub struct Made {
     pub issues: Vec<String>,
     /// 手本の形を使えたノーツの割合
     pub borrowed: f64,
+    /// AIへの★の指示（AI以外では target と同じ）
+    pub ask: f64,
 }
 
 /// 無音に近い所は休みにする。
@@ -232,9 +243,10 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
     let learned = opt.engine == Engine::Style;
     let listener = learned.then(|| Listener::new(f, &g, stars));
     let style = opt.style.as_deref().filter(|_| learned);
-    let share = opt.slider.or(style.map(|s| s.slider_share(stars))).unwrap_or_else(|| {
-        interp(stars, &[1.5, 3.0, 5.0, 7.0], &[0.57, 0.49, 0.42, 0.38])
-    });
+    let share = opt
+        .slider
+        .or(style.map(|s| s.slider_share(stars)))
+        .unwrap_or_else(|| interp(stars, &[1.5, 3.0, 5.0, 7.0], &[0.57, 0.49, 0.42, 0.38]));
     let energy = energy_curve(song, &g);
     let base = rhythm::target_density(stars).max(0.4) * seconds * opt.density;
     let shell = timing_shell(song, stars, opt);
@@ -261,7 +273,8 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
         let off = (got - stars).abs();
         if best.as_ref().is_none_or(|b| off < (b.stars - stars).abs()) {
             let borrowed = borrowed as f64 / notes.len().max(1) as f64;
-            best = Some(Made { beatmap: bm, stars: got, target: stars, issues: vec![], borrowed });
+            best =
+                Some(Made { beatmap: bm, stars: got, target: stars, issues: vec![], borrowed, ask: stars });
         }
         if off < 0.06 {
             break;
@@ -282,18 +295,19 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
 }
 
 /// ノーツ以外（設定とタイミング）を埋めた譜面。
-fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
+pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
     let segments = &song.tempo.segments;
     let beat = median(&segments.iter().map(|s| s.beat_length).collect::<Vec<_>>());
     let how = match opt.engine {
         Engine::Style => "style 自動生成 手本から合成",
         Engine::Rule => "rule 自動生成 ルール",
+        Engine::Ai => "ai 自動生成 Mapperatorinator",
     };
     let mut bm = Beatmap {
         title: song.title.clone(),
         artist: song.artist.clone(),
         creator: opt.creator.clone(),
-        version: level_name(stars).into(),
+        version: format!("{}{}", if opt.engine == Engine::Ai { "AI " } else { "" }, level_name(stars)),
         tags: format!("mapforge auto-generated {how}"),
         ar: lookup1(&AR, stars),
         od: lookup1(&OD, stars),
@@ -419,9 +433,10 @@ fn to_notes(lab: &[u8], g: &Grid, song: &Song, shell: &Beatmap, stars: f64, ener
         last_combo = Some(combo);
         // 効果音: 2・4拍目に手拍子、サビ頭にシンバル
         for k in 0..=if n.slider { n.slides as usize } else { 0 } {
-            let at = (i + ((j - i) as f64 * k as f64 / n.slides as f64).round_ties_even() as usize).min(g.len() - 1);
+            let at = (i + ((j - i) as f64 * k as f64 / n.slides as f64).round_ties_even() as usize)
+                .min(g.len() - 1);
             let mut h = 0;
-            if g.pos[at] % g.div == 0 && (g.pos[at] / g.div) % 2 == 1 && stars > 1.9 {
+            if g.pos[at].is_multiple_of(g.div) && (g.pos[at] / g.div) % 2 == 1 && stars > 1.9 {
                 h |= CLAP;
             }
             if song.kiai.iter().any(|q| (q.0 - g.times[at]).abs() < 0.02) {
@@ -489,9 +504,7 @@ mod tests {
     #[test]
     fn both_engines_make_clean_maps() {
         let (s, style) = (song(), sample_style());
-        for (engine, style) in
-            [(Engine::Rule, None), (Engine::Style, None), (Engine::Style, Some(style))]
-        {
+        for (engine, style) in [(Engine::Rule, None), (Engine::Style, None), (Engine::Style, Some(style))] {
             let opt = Options { engine, style: style.clone(), ..Default::default() };
             for stars in [2.0, 3.5, 5.0] {
                 let m = make_map(&s, stars, &opt, &|_| {}).unwrap();

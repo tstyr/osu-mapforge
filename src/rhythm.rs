@@ -325,9 +325,9 @@ pub fn by_rules(f: &Features, g: &Grid, stars: f64, count: usize, active: Option
     while k + 1 < idx.len() {
         let (a, b) = (idx[k], idx[k + 1]);
         let span = b - a;
-        let strong = g.pos[a] % g.div == 0 || g.quarter(a) == 2;
+        let strong = g.pos[a].is_multiple_of(g.div) || g.quarter(a) == 2;
         if (2..=g.div * 2).contains(&span) && strong && x[a][6] > -0.35 {
-            let joined = g.pos[b] % g.div != 0 && span <= g.div;
+            let joined = !g.pos[b].is_multiple_of(g.div) && span <= g.div;
             let t = if joined { b } else { b - (span - 1).min(g.div / 2).max(1) };
             if t > a {
                 out[a] = HEAD;

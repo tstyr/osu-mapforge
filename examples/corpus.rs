@@ -3,6 +3,7 @@
 //!   cargo run --release --example corpus -- tempo [-v]  拍の検出が作者の拍と合う割合と、位置のずれ
 //!   cargo run --release --example corpus -- rhythm      叩く位置の一致度（学習に使っていない曲だけ）
 //!   cargo run --release --example corpus -- maps [曲数]  曲だけから譜面を作り、★のずれと検査結果を集計
+//!   cargo run --release --example corpus -- style       標準の手本 (default) を作る
 //!   cargo run --release --example corpus -- train-data  .local/rhythm_data.npz と tempo_data.npz を作る
 //!   cargo run --release --example corpus -- dump 音声 出力.npz   解析の途中結果（検証用）
 
@@ -25,10 +26,20 @@ fn main() -> Result<()> {
         Some("tempo") => tempo(args.len() > 1),
         Some("rhythm") => rhythm_agreement(),
         Some("maps") => maps(args.get(1).map_or(Ok(18), |n| n.parse())?),
+        Some("style") => build_style(),
         Some("train-data") => train_data(),
         Some("dump") if args.len() == 3 => dump(Path::new(&args[1]), Path::new(&args[2])),
         _ => bail!("使い方はこのファイルの先頭を見てください"),
     }
+}
+
+fn build_style() -> Result<()> {
+    let all: Vec<_> = tracks()?.iter().flat_map(|j| beatmaps(j).unwrap_or_default()).collect();
+    let ok: Vec<_> = all.into_iter().filter(|m| (0.8..9.0).contains(&m.0)).collect();
+    let s = Style::build(&ok)?;
+    s.save(&paths::style_file("default"))?;
+    println!("{} 譜面 / {} ノーツ", s.maps(), s.len());
+    Ok(())
 }
 
 fn tracks() -> Result<Vec<PathBuf>> {
@@ -170,7 +181,9 @@ fn labels_from_map(bm: &Beatmap) -> Option<(Grid, Vec<u8>, f64)> {
         let mut lab = vec![NONE; g.len()];
         let mut hit = 0;
         for o in &bm.objects {
-            let Some(i) = near(o.time as f64).filter(|&i| matches!(lab[i], NONE | TAIL)) else { continue };
+            let Some(i) = near(o.time as f64).filter(|&i| matches!(lab[i], NONE | TAIL)) else {
+                continue;
+            };
             hit += 1;
             let span = (o.end() - o.time) as f64 / o.slides as f64;
             let marks: Vec<_> = (1..=o.slides).map(|r| near(o.time as f64 + span * r as f64)).collect();
@@ -296,7 +309,9 @@ fn train_data() -> Result<()> {
     let rows: Vec<Row> = tracks
         .par_iter()
         .map(|j| {
-            let Ok(f) = features(j) else { return Default::default() };
+            let Ok(f) = features(j) else {
+                return Default::default();
+            };
             let maps = labelled(j)
                 .into_iter()
                 .map(|(s, g, l)| {
@@ -304,7 +319,9 @@ fn train_data() -> Result<()> {
                     (s, g, l, x)
                 })
                 .collect();
-            let Some((reds, _)) = truth(j).filter(|t| is_steady(&t.0)) else { return (maps, None, None) };
+            let Some((reds, _)) = truth(j).filter(|t| is_steady(&t.0)) else {
+                return (maps, None, None);
+            };
             let (beat, first) = (reds[0].beat_length / 1000.0, reds[0].time / 1000.0);
             let cands = analysis::tempo_candidates(&f);
             let answer = cands.iter().rposition(|(b, p, _)| {

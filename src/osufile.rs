@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -561,8 +561,7 @@ pub fn fit_inside(o: &mut HitObject) {
             0
         }
     };
-    let (dx, dy) =
-        (shift(&mut p.iter().map(|q| q.0), WIDTH), shift(&mut p.iter().map(|q| q.1), HEIGHT));
+    let (dx, dy) = (shift(&mut p.iter().map(|q| q.0), WIDTH), shift(&mut p.iter().map(|q| q.1), HEIGHT));
     o.x += dx;
     o.y += dy;
     for q in &mut o.points {
@@ -579,27 +578,26 @@ pub fn safe_name(s: &str) -> String {
     if s.is_empty() { "untitled".into() } else { s }
 }
 
-/// maps と、zip 内の名前 → 中身 の組から .osz を作る。
-pub fn write_osz(path: &Path, maps: &[Beatmap], files: &[(String, Vec<u8>)]) -> Result<PathBuf> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut z = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(path)?));
+/// maps と音源 (zip 内の名前, 中身) から .osz を作る。
+pub fn pack_osz(maps: &[Beatmap], audio: (&str, &[u8])) -> Result<Vec<u8>> {
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
     let pack = zip::write::SimpleFileOptions::default();
     let store = pack.compression_method(zip::CompressionMethod::Stored); // 音声は縮まないのでそのまま
-    for (name, data) in files {
-        z.start_file(name.as_str(), store)?;
-        z.write_all(data)?;
-    }
+    z.start_file(audio.0, store)?;
+    z.write_all(audio.1)?;
     for m in maps {
         // 中のファイル名は、文字化けしないよう英数字だけにする
-        let name =
-            format!("{} - {} ({}) [{}]", ascii(&m.artist), ascii(&m.title), ascii(&m.creator), ascii(&m.version));
+        let name = format!(
+            "{} - {} ({}) [{}]",
+            ascii(&m.artist),
+            ascii(&m.title),
+            ascii(&m.creator),
+            ascii(&m.version)
+        );
         z.start_file(safe_name(&name) + ".osu", pack)?;
         z.write_all(m.dumps().as_bytes())?;
     }
-    z.finish()?.flush()?;
-    Ok(path.to_path_buf())
+    Ok(z.finish()?.into_inner())
 }
 
 pub fn read_osz(path: &Path) -> Result<Vec<Beatmap>> {
@@ -633,7 +631,11 @@ mod tests {
         s.sample = (2, 1);
         let mut m = Beatmap { title: "夜の歌 Night".into(), ..Default::default() };
         m.timing = vec![TimingPoint::red(20.125, 333.333333333, 4)];
-        m.timing.push(TimingPoint { beat_length: -50.0, uninherited: false, ..TimingPoint::red(900.0, 1.0, 4) });
+        m.timing.push(TimingPoint {
+            beat_length: -50.0,
+            uninherited: false,
+            ..TimingPoint::red(900.0, 1.0, 4)
+        });
         m.objects = vec![HitObject::circle(500, 10, 20), s];
         m.objects[1].end_time = (1000.0 + m.slider_duration(&m.objects[1])).round() as i32;
         m
@@ -660,14 +662,20 @@ mod tests {
 
     #[test]
     fn broken_lines_are_skipped() {
-        let m = parse("[TimingPoints]\n0,500,4\nx,y\n10,NaN\n[HitObjects]\n1,2,3\n5,6,700,1,0\n1,1,9,2,0,B|x,1,0\n");
+        let m = parse(
+            "[TimingPoints]\n0,500,4\nx,y\n10,NaN\n[HitObjects]\n1,2,3\n5,6,700,1,0\n1,1,9,2,0,B|x,1,0\n",
+        );
         assert_eq!((m.timing.len(), m.objects.len()), (1, 1));
         assert!(parse("").timing.is_empty());
     }
 
     #[test]
     fn path_has_the_right_length() {
-        for (c, pts) in [('L', vec![(200, 100)]), ('P', vec![(150, 60), (200, 100)]), ('B', vec![(150, 0), (150, 0), (200, 99)])] {
+        for (c, pts) in [
+            ('L', vec![(200, 100)]),
+            ('P', vec![(150, 60), (200, 100)]),
+            ('B', vec![(150, 0), (150, 0), (200, 99)]),
+        ] {
             let mut o = HitObject::circle(0, 100, 100);
             (o.kind, o.curve, o.points, o.length) = (Kind::Slider, c, pts, 90.0);
             let p = curve_path(&o, 2.0);
@@ -681,7 +689,9 @@ mod tests {
         let mut o = HitObject::circle(0, 500, -7);
         (o.kind, o.curve, o.points, o.length) = (Kind::Slider, 'L', vec![(560, -7)], 60.0);
         fit_inside(&mut o);
-        assert!(curve_path(&o, 4.0).iter().all(|p| (0.0..=512.0).contains(&p.0) && (0.0..=384.0).contains(&p.1)));
+        assert!(
+            curve_path(&o, 4.0).iter().all(|p| (0.0..=512.0).contains(&p.0) && (0.0..=384.0).contains(&p.1))
+        );
     }
 
     #[test]

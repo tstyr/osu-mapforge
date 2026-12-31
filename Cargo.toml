@@ -37,3 +37,6 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[lints.clippy]
+needless_range_loop = "allow"

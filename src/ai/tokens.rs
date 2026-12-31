@@ -129,7 +129,15 @@ impl Event {
         use Kind::*;
         matches!(
             self.kind,
-            Circle | Spinner | SpinnerEnd | SliderHead | LastAnchor | SliderEnd | Beat | Measure | TimingPoint
+            Circle
+                | Spinner
+                | SpinnerEnd
+                | SliderHead
+                | LastAnchor
+                | SliderEnd
+                | Beat
+                | Measure
+                | TimingPoint
         )
     }
 
@@ -286,7 +294,8 @@ mod tests {
     fn anchors_are_spread_in_time() {
         // T(100) 頭 アンカー アンカー T(400) 最後の点
         let mut t = Track::default();
-        for (k, v) in [(Time, 100), (SliderHead, 0), (BezierAnchor, 0), (BezierAnchor, 0), (Time, 400), (LastAnchor, 0)]
+        for (k, v) in
+            [(Time, 100), (SliderHead, 0), (BezierAnchor, 0), (BezierAnchor, 0), (Time, 400), (LastAnchor, 0)]
         {
             t.events.push(if k == Time { Event::time(v) } else { Event::mark(k) });
         }

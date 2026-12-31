@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#ff8caa", "#78c8ff", "#ffd76e", "#96ebaa"];
 const LEVELS = [["Easy", 1.7], ["Normal", 2.3], ["Hard", 3.4], ["Insane", 4.7], ["Extra", 5.8]];
-let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false;
+let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false, making = false;
 
 // ---- 通信 ------------------------------------------------------------------
 async function api(path, opt) {
@@ -45,6 +45,10 @@ function sync() {
   $("score").hidden = !song;
   const eng = document.querySelector("[name=engine]:checked").value;
   $("styleRow").hidden = eng !== "style";
+  $("aiSetup").hidden = eng !== "ai" || aiReady;
+  $("make").hidden = eng === "ai" && !aiReady;
+  $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
+  $("stop").hidden = !making;
 }
 
 // ---- 曲 --------------------------------------------------------------------
@@ -251,29 +255,43 @@ $("later").onclick = () => setTempo({ ...manual(), offset: +$("offset").value + 
 $("flip").onclick = () => setTempo({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) });
 $("triple").onchange = () => setTempo(manual());
 document.querySelectorAll("[name=engine]").forEach((r) => { r.onchange = sync; });
-$("make").onclick = () => during("始めています", async () => {
+// 途中でやめられる作業
+const long = (fn) => during("始めています", async () => {
+  making = true; $("stop").disabled = false; sync();
+  try { await fn(); } finally { making = false; }
+});
+$("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
+$("aiGo").onclick = () => during("始めています", async () => { await wait(await post("/api/ai", {})); await status(); });
+$("make").onclick = () => long(async () => {
   const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, title: $("title").value, artist: $("artist").value };
   maps = (await wait(await post(`/api/song/${song.id}/make`, q))).map(number); cur = maps.length - 1; sel = null;
   $("get").href = `/api/song/${song.id}/osz`; listMaps();
 });
-$("redo").onclick = () => during("始めています", async () => {
+$("redo").onclick = () => long(async () => {
   maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { index: cur, start: sel[0], end: sel[1] }))); listMaps();
 });
 $("learnOpen").onclick = () => { $("learnError").hidden = true; $("learn").showModal(); };
 $("learnCancel").onclick = () => $("learn").close();
 $("learnForm").onsubmit = async (e) => {
   e.preventDefault(); const f = new FormData(); f.append("name", $("learnName").value); for (const x of $("learnFiles").files) f.append("files", x);
-  $("learnGo").disabled = true;
-  try { const r = await wait(await api("/api/style", { method: "POST", body: f })); setStyles(r.styles, r.name); $("learn").close(); }
-  catch (err) { $("learnError").textContent = err.message; $("learnError").hidden = false; }
-  $("learnGo").disabled = false;
+  learn(api("/api/style", { method: "POST", body: f }));
 };
+$("songsGo").onclick = () => learn(post("/api/style/songs", {}));
+async function learn(started) {
+  const go = [$("learnGo"), $("songsGo")]; go.forEach((b) => { b.disabled = true; });
+  $("learnError").hidden = true; $("learnGo").textContent = "覚えています…";
+  try { const r = await wait(await started); setStyles(r.styles, r.name); $("learn").close(); }
+  catch (err) { $("learnError").textContent = err.message; $("learnError").hidden = false; }
+  go.forEach((b) => { b.disabled = false; }); $("learnGo").textContent = "覚えさせる";
+}
 function setStyles(list, pick) {
   $("style").replaceChildren(...list.map((n) => new Option(n === "default" ? "標準（いろいろな作者）" : n, n, false, n === pick)));
   if (!list.includes("default")) $("style").prepend(new Option("手本なし（配置はルールで補う）", "", !list.length, !pick || pick === "default"));
 }
-api("/api/status").then((s) => {
-  aiReady = s.ai; setStyles(s.styles, "default");
-  if (!aiReady) { document.querySelector("[value=ai]").disabled = true; $("aiNote").textContent = "準備が必要: uv run mapforge ai-setup"; }
-});
-sync(); frame();
+async function status() {
+  const s = await api("/api/status");
+  aiReady = s.ai; setStyles(s.styles, $("style").value || "default"); $("songsRow").hidden = !s.songs;
+  $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "GPUがないのでCPUで動かす（かなり遅い）"}`;
+  sync();
+}
+status(); sync(); frame();

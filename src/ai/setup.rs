@@ -1,0 +1,335 @@
+//! AIに必要なものを一度だけ取得する: 実行環境 (ONNX Runtime + DirectML) と、モデルの重み。
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use half::f16;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::paths::home;
+
+pub const RUNTIME: &str = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" };
+
+/// DLL は Python 用の配布物に入っているものを使う（NuGet 版は 200MB を超えるため）
+const WHEEL: Remote = Remote {
+    url: "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl",
+    size: 25_111_930,
+    sha256: "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614",
+};
+const WEIGHTS: Remote = Remote {
+    url: "https://huggingface.co/OliBomby/Mapperatorinator-v32/resolve/74f22583400d259bf424819e11027c17933efe54/gamemode=0/model.safetensors",
+    size: 865_544_236,
+    sha256: "dc60cf15609a1e93bf2280b360f00ba30b833c8e95d088db21babe44e1c4d6e9",
+};
+const FROM_WHEEL: [(&str, &str); 4] = [
+    ("onnxruntime/capi/onnxruntime.dll", "onnxruntime.dll"),
+    ("onnxruntime/capi/DirectML.dll", "DirectML.dll"),
+    ("onnxruntime/LICENSE", "LICENSE.onnxruntime.txt"),
+    ("onnxruntime/ThirdPartyNotices.txt", "ThirdPartyNotices.onnxruntime.txt"),
+];
+const GRAPHS: [(&str, &[u8]); 2] = [
+    ("encoder.onnx", include_bytes!("../../assets/ai/encoder.onnx")),
+    ("decoder.onnx", include_bytes!("../../assets/ai/decoder.onnx")),
+];
+const RECIPE: &str = include_str!("../../assets/ai/weights.json");
+
+struct Remote {
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    size: u64,
+    sha256: String,
+    tensors: Vec<Piece>,
+}
+
+/// .bin の中の1区画。from を part=[i,n] で切って転置したもの、または計算で作る表。
+#[derive(Deserialize)]
+struct Piece {
+    at: u64,
+    len: usize,
+    from: Option<String>,
+    make: Option<String>,
+    #[serde(default)]
+    part: [usize; 2],
+    #[serde(default)]
+    t: bool,
+    #[serde(default, rename = "as")]
+    kind: String,
+}
+
+pub fn dir() -> PathBuf {
+    home().join("ai")
+}
+
+/// 中身の版。どれかが変わったら入れ直しになる。
+fn stamp() -> String {
+    let mut h = Sha256::new();
+    GRAPHS.iter().for_each(|g| h.update(g.1));
+    h.update(RECIPE);
+    h.update(WHEEL.sha256);
+    hex(&h.finalize())
+}
+
+pub fn ready() -> bool {
+    static STAMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(stamp);
+    fs::read_to_string(dir().join("ready")).is_ok_and(|s| s == *STAMP)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|v| format!("{v:02x}")).collect()
+}
+
+/// 途中で止めても、もう一度呼べば続きから進む。
+pub fn setup(log: &dyn Fn(&str)) -> Result<()> {
+    if ready() {
+        log("AIはもう使えます");
+        return Ok(());
+    }
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        bail!("AIの自動導入は 64bit の Windows だけに対応しています");
+    }
+    let dir = dir();
+    fs::create_dir_all(&dir)?;
+    // 2つ同時に走ると互いのファイルを壊すので、鍵を取る（終了すれば自動で外れる）
+    let lock = File::create(dir.join("lock"))?;
+    ensure!(lock.try_lock().is_ok(), "AIの準備は、ほかの mapforge で進行中です");
+
+    let wheel = dir.join("runtime.zip");
+    if !FROM_WHEEL.iter().all(|f| dir.join(f.1).is_file()) {
+        download(&WHEEL, &wheel, "実行環境", log)?;
+        let mut z = zip::ZipArchive::new(File::open(&wheel)?)?;
+        for (from, to) in FROM_WHEEL {
+            write_then_rename(&dir.join(to), |w| Ok(std::io::copy(&mut z.by_name(from)?, w).map(|_| ())?))?;
+        }
+        drop(z);
+        fs::remove_file(&wheel)?;
+    }
+    for (name, bytes) in GRAPHS {
+        fs::write(dir.join(name), bytes)?;
+    }
+    let targets: HashMap<String, Target> = serde_json::from_str(RECIPE)?;
+    let good = |name: &str, t: &Target| hash(&dir.join(name)).is_ok_and(|h| h == t.sha256);
+    let missing: Vec<_> = targets.iter().filter(|(n, t)| !good(n, t)).collect();
+    if !missing.is_empty() {
+        let raw = dir.join("model.safetensors");
+        download(&WEIGHTS, &raw, "モデル", log)?;
+        log("モデルを変換しています");
+        for (name, t) in missing {
+            convert(&raw, &dir.join(name), t)?;
+            ensure!(good(name, t), "{name} の変換結果が想定と違います");
+        }
+        fs::remove_file(&raw)?;
+    }
+    fs::write(dir.join("ready"), stamp())?;
+    log("AIの準備ができました");
+    Ok(())
+}
+
+fn write_then_rename(to: &Path, fill: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
+    let tmp = to.with_extension("tmp");
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    fill(&mut w)?;
+    w.into_inner()?.sync_all()?;
+    Ok(fs::rename(&tmp, to)?)
+}
+
+fn hash(p: &Path) -> Result<String> {
+    let (mut f, mut h, mut buf) = (File::open(p)?, Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match f.read(&mut buf)? {
+            0 => return Ok(hex(&h.finalize())),
+            n => h.update(&buf[..n]),
+        }
+    }
+}
+
+fn download(r: &Remote, to: &Path, what: &str, log: &dyn Fn(&str)) -> Result<()> {
+    let part = to.with_extension("part");
+    if fs::metadata(to).is_ok_and(|m| m.len() == r.size) {
+        return Ok(());
+    }
+    let mb = |b: u64| b / 1_000_000;
+    let mut fails = 0;
+    loop {
+        let have = fs::metadata(&part).map_or(0, |m| m.len());
+        if have >= r.size {
+            break;
+        }
+        match fetch(r, &part, have, &|n| log(&format!("{what}をダウンロード中 {} / {}MB", mb(n), mb(r.size))))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                let more = fs::metadata(&part).map_or(0, |m| m.len()) > have;
+                fails = if more { 1 } else { fails + 1 };
+                if fails >= 4 {
+                    return Err(e.context(format!(
+                        "{what}をダウンロードできません（もう一度実行すると続きから始まります）"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2 << fails));
+            }
+        }
+    }
+    if hash(&part)? != r.sha256 {
+        fs::remove_file(&part)?;
+        bail!("{what}のファイルが壊れていました。もう一度実行してください");
+    }
+    Ok(fs::rename(&part, to)?)
+}
+
+fn fetch(r: &Remote, part: &Path, have: u64, tell: &dyn Fn(u64)) -> Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent("mapforge")
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .build()
+        .into();
+    let mut q = agent.get(r.url);
+    if have > 0 {
+        q = q.header("Range", format!("bytes={have}-"));
+    }
+    let res = q.call()?;
+    let resumed = res.status() == 206;
+    let mut f = File::options().create(true).append(resumed).write(true).truncate(!resumed).open(part)?;
+    let mut n = if resumed { have } else { 0 };
+    let mut body = res.into_body().into_with_config().limit(r.size - n + 1).reader();
+    let (mut buf, mut told) = (vec![0; 1 << 18], n);
+    tell(n);
+    loop {
+        let k = body.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        f.write_all(&buf[..k])?;
+        n += k as u64;
+        if n - told >= r.size / 50 {
+            told = n;
+            tell(n);
+        }
+    }
+    ensure!(n >= r.size, "接続が途中で切れました");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+/// safetensors の重みを、書き出した ONNX が読む並びに詰め直す。
+fn convert(raw: &Path, to: &Path, target: &Target) -> Result<()> {
+    let mut f = BufReader::new(File::open(raw)?);
+    let mut len = [0; 8];
+    f.read_exact(&mut len)?;
+    let mut head = vec![0; u64::from_le_bytes(len) as usize];
+    f.read_exact(&mut head)?;
+    let mut index: HashMap<String, serde_json::Value> = serde_json::from_slice(&head)?;
+    index.remove("__metadata__");
+    let base = 8 + head.len() as u64;
+    write_then_rename(to, |w| {
+        let mut at = 0;
+        for p in &target.tensors {
+            ensure!(p.at >= at, "重みの表が並んでいません");
+            std::io::copy(&mut std::io::repeat(0).take(p.at - at), w)?;
+            let bytes = match (&p.from, p.make.as_deref()) {
+                (Some(key), _) => {
+                    let e = index.get(key).with_context(|| format!("モデルに {key} がありません"))?;
+                    let e = Entry::deserialize(e)?;
+                    ensure!(e.dtype == "F32", "{key} の型が {} です", e.dtype);
+                    let mut b = vec![0; (e.data_offsets[1] - e.data_offsets[0]) as usize];
+                    f.seek(SeekFrom::Start(base + e.data_offsets[0]))?;
+                    f.read_exact(&mut b)?;
+                    let v: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                    cut(&v, &e.shape, p)
+                }
+                (_, Some(make)) => table(make, p.len)?,
+                _ => bail!("重みの表が壊れています"),
+            };
+            ensure!(bytes.len() == p.len, "重みの大きさが違います: {:?}", p.from);
+            w.write_all(&bytes)?;
+            at = p.at + p.len as u64;
+        }
+        std::io::copy(&mut std::io::repeat(0).take(target.size - at), w)?;
+        Ok(())
+    })
+}
+
+fn cut(v: &[f32], shape: &[usize], p: &Piece) -> Vec<u8> {
+    let n = v.len() / p.part[1].max(1);
+    let v = &v[p.part[0] * n..][..n];
+    let turned: Vec<f32>;
+    let v = if p.t {
+        let cols = shape[1];
+        turned = (0..cols).flat_map(|c| v.iter().skip(c).step_by(cols).copied()).collect();
+        &turned
+    } else {
+        v
+    };
+    match p.kind.as_str() {
+        "f16" => v.iter().flat_map(|x| f16::from_f32(*x).to_le_bytes()).collect(),
+        _ => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    }
+}
+
+/// 学習した値ではなく式で決まる表（回転位置の sin / cos と、ただの連番）
+fn table(kind: &str, len: usize) -> Result<Vec<u8>> {
+    let wave = |f: fn(f64) -> f64| -> Vec<u8> {
+        (0..len / 2)
+            .flat_map(|k| {
+                let (row, i) = (k / 32, k % 32);
+                nearest(f(row as f64 * (1.0 / 10000f64.powf(i as f64 / 32.0)))).to_le_bytes()
+            })
+            .collect()
+    };
+    Ok(match kind {
+        "cos" => wave(f64::cos),
+        "sin" => wave(f64::sin),
+        "count" => (0..len as i64 / 8).flat_map(|i| i.to_le_bytes()).collect(),
+        _ => bail!("知らない表: {kind}"),
+    })
+}
+
+/// f16 へ直接丸める（f16::from_f64 は f32 を経由するので、2回丸めた値になることがある）。
+fn nearest(x: f64) -> f16 {
+    let step = 2f64.powi((x.abs().log2().floor() as i32).max(-14) - 10);
+    f16::from_f64((x / step).round_ties_even() * step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_and_turns() {
+        let v: Vec<f32> = (0..12).map(|x| x as f32).collect();
+        let p = Piece { at: 0, len: 0, from: None, make: None, part: [1, 2], t: true, kind: "f32".into() };
+        let b = cut(&v, &[4, 3], &p);
+        let got: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        assert_eq!(got, [6.0, 9.0, 7.0, 10.0, 8.0, 11.0]);
+    }
+
+    /// 手元に元の重みがあるときだけ: 変換結果が書き出し時の記録と一致するか。
+    #[test]
+    fn converts_the_real_weights() {
+        let Some(raw) = std::env::var_os("MAPFORGE_WEIGHTS") else {
+            return;
+        };
+        let targets: HashMap<String, Target> = serde_json::from_str(RECIPE).unwrap();
+        for (name, t) in &targets {
+            let to = std::env::temp_dir().join(format!("mapforge-{}-{name}", std::process::id()));
+            convert(Path::new(&raw), &to, t).unwrap();
+            assert_eq!(hash(&to).unwrap(), t.sha256, "{name}");
+            fs::remove_file(&to).unwrap();
+        }
+    }
+}

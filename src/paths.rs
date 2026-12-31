@@ -11,10 +11,10 @@ pub fn home() -> PathBuf {
     // 開発中（target/… の下で動いているとき）はリポジトリの .local を使う
     if let Ok(exe) = std::env::current_exe() {
         for d in exe.ancestors().skip(1) {
-            if d.file_name().is_some_and(|n| n == "target") {
-                if let Some(p) = d.parent().map(|r| r.join(".local")).filter(|p| p.is_dir()) {
-                    return p;
-                }
+            if d.file_name().is_some_and(|n| n == "target")
+                && let Some(p) = d.parent().map(|r| r.join(".local")).filter(|p| p.is_dir())
+            {
+                return p;
             }
         }
     }
@@ -46,4 +46,10 @@ pub fn find_style(name: &str) -> Result<Option<PathBuf>> {
         bail!("手本 '{name}' がありません。README の「手本を作る」を見てください");
     }
     Ok(None)
+}
+
+/// PCに入っている osu! の譜面フォルダ。
+pub fn osu_songs() -> Option<PathBuf> {
+    let d = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("osu!").join("Songs");
+    d.is_dir().then_some(d)
 }

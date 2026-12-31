@@ -102,12 +102,8 @@ fn log_add(a: f32, b: f32) -> f32 {
 pub fn sample(logits: &[f32], top_p: f32, rng: &mut fastrand::Rng) -> i64 {
     let all = log_sum(logits);
     let floor = (1.0 - top_p) / logits.len() as f32; // これ未満は、全部合わせても切り捨てられる側
-    let mut p: Vec<(f32, usize)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, v)| ((v - all).exp(), i))
-        .filter(|p| p.0 >= floor)
-        .collect();
+    let mut p: Vec<(f32, usize)> =
+        logits.iter().enumerate().map(|(i, v)| ((v - all).exp(), i)).filter(|p| p.0 >= floor).collect();
     p.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let mut sum = 0.0;
     let keep = p.iter().position(|x| {

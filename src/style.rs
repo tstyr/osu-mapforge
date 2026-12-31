@@ -135,7 +135,8 @@ impl Style {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).with_context(|| format!("手本が開けません: {}", path.display()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("手本が開けません: {}", path.display()))?;
         let mut z = Npz::read(std::io::BufReader::new(file))?;
         let mut f = |k: &str| z.take(k).map(Array::f32);
         fn split<const N: usize>(v: Vec<f32>) -> Vec<[f32; N]> {
@@ -226,9 +227,8 @@ impl Style {
             self.beat.push(beat as f32);
             self.step.push([step.0 as f32, step.1 as f32]);
             self.span.push([rel[3].0 as f32, rel[3].1 as f32]);
-            self.mids.push(std::array::from_fn(|i| {
-                (if i % 2 == 0 { rel[i / 2].0 } else { rel[i / 2].1 }) as f32
-            }));
+            self.mids
+                .push(std::array::from_fn(|i| (if i % 2 == 0 { rel[i / 2].0 } else { rel[i / 2].1 }) as f32));
             self.heading.push(head as f32);
             self.length.push(length as f32);
             self.slides.push(slides as i64);
@@ -250,7 +250,8 @@ impl Style {
 }
 
 /// フォルダ・.osz・.osu から osu!standard の譜面を集める。壊れたファイルは飛ばす。
-pub fn collect(paths: &[PathBuf], log: &dyn Fn(&str)) -> Vec<Beatmap> {
+/// 多すぎるときは、偏らないよう limit 個のファイルを無作為に選ぶ。
+pub fn collect(paths: &[PathBuf], limit: usize, log: &dyn Fn(&str)) -> Vec<Beatmap> {
     fn walk(p: &Path, out: &mut Vec<PathBuf>) {
         let mut items: Vec<_> = std::fs::read_dir(p).into_iter().flatten().flatten().collect();
         items.sort_by_key(|e| e.file_name());
@@ -258,7 +259,9 @@ pub fn collect(paths: &[PathBuf], log: &dyn Fn(&str)) -> Vec<Beatmap> {
             // リンクはたどらない（輪になっていると終わらない）
             match e.file_type() {
                 Ok(t) if t.is_dir() => walk(&e.path(), out),
-                Ok(t) if t.is_file() && matches!(ext(&e.path()).as_str(), "osz" | "osu") => out.push(e.path()),
+                Ok(t) if t.is_file() && matches!(ext(&e.path()).as_str(), "osz" | "osu") => {
+                    out.push(e.path())
+                }
                 _ => {}
             }
         }
@@ -266,6 +269,10 @@ pub fn collect(paths: &[PathBuf], log: &dyn Fn(&str)) -> Vec<Beatmap> {
     let mut files = vec![];
     for p in paths {
         if p.is_dir() { walk(p, &mut files) } else { files.push(p.clone()) }
+    }
+    if files.len() > limit {
+        fastrand::Rng::with_seed(1).shuffle(&mut files);
+        files.truncate(limit);
     }
     let mut out = vec![];
     for q in files {

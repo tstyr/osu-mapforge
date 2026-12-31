@@ -153,7 +153,9 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
             }
             Kind::Spinner => spinner = Some(g),
             Kind::SpinnerEnd => {
-                let Some(s) = spinner.take().filter(|s| s.time < g.time) else { continue };
+                let Some(s) = spinner.take().filter(|s| s.time < g.time) else {
+                    continue;
+                };
                 let mut o = HitObject::circle(s.time.unwrap_or(0), 256, 192);
                 (o.kind, o.end_time, o.new_combo) = (osufile::Kind::Spinner, time, true);
                 if let Some(s) = g.sounds.first() {
@@ -179,7 +181,9 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
                 tail = Some(g);
             }
             Kind::SliderEnd => {
-                let (Some(head), Some(tail)) = (slider.take(), tail.take()) else { continue };
+                let (Some(head), Some(tail)) = (slider.take(), tail.take()) else {
+                    continue;
+                };
                 let o = base(&head);
                 if let Some(o) = finish_slider(&bm, o, &head, &anchors, &tail, &g, &mut changes) {
                     bm.objects.push(o);
@@ -333,7 +337,8 @@ mod tests {
         let shell = Beatmap { timing: vec![red(0.0, 400.0)], slider_multiplier: 1.0, ..Default::default() };
         let t = Event::time;
         let m = Event::mark;
-        let pos = |x: i32, y: i32| Event::decode(1664 + ((y + 256) / 32 * 33 + (x + 256) / 32) as i64, 0).unwrap();
+        let pos =
+            |x: i32, y: i32| Event::decode(1664 + ((y + 256) / 32 * 33 + (x + 256) / 32) as i64, 0).unwrap();
         let ev = [
             t(400),
             pos(96, 96),

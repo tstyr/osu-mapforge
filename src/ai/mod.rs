@@ -1,8 +1,174 @@
 //! C: 公開AIモデル Mapperatorinator V32 (MIT) で譜面を作る。
 
 pub mod decode;
+pub mod gpu;
+pub mod mel;
+pub mod model;
 mod post;
+pub mod setup;
 pub mod tokens;
+
+use std::sync::atomic::Ordering::Relaxed;
+
+use anyhow::{Result, bail};
+
+use crate::analysis::FPS;
+use crate::audio::Audio;
+use crate::check;
+use crate::generate::{Made, Options, Song, set_breaks, timing_shell};
+pub use model::{Device, Model};
+
+/// AIに渡す音（16kHz モノラル、最大音量を 1 にそろえる）。
+pub fn listen_track(audio: &Audio) -> Vec<f32> {
+    let mut x = audio.mono(decode::RATE);
+    let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if top > 0.0 {
+        x.iter_mut().for_each(|v| *v /= top);
+    }
+    x
+}
+
+/// 試作に使う長さ (秒) と、そこの★が曲全体の★に占める割合（人の譜面 150 枚での中央値）
+const TRIAL: f64 = 25.0;
+const TRIAL_SHARE: f64 = 0.92;
+
+/// 何を作るか
+pub enum Job {
+    /// 曲全体。AIは★をきっちり守らないので、先に一部を試作して指示を合わせる
+    Whole,
+    /// start..end (ms) の前後だけ。ask は曲全体を作ったときの指示 (`Made::ask`)
+    Part { start: i32, end: i32, ask: f64 },
+}
+
+/// 拍はこちらから渡し、ノーツだけをAIに作らせる。
+pub fn make_map(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    stars: f64,
+    opt: &Options,
+    job: Job,
+    log: &dyn Fn(&str),
+) -> Result<Made> {
+    let stars = stars.clamp(1.0, 9.0);
+    let mut run = |ask, range, what: &str| {
+        attempt(model, song, audio, stars, ask, opt, range, &|p| log(&format!("{what} {p}%")))
+    };
+    if let Job::Part { start, end, ask } = job {
+        return run(ask, Some((start, end)), "AIで作り直し中");
+    }
+    // 短い曲は、試作の代わりに全体を作ってみる
+    let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
+    let share = if trial.is_some() { TRIAL_SHARE } else { 1.0 };
+    let mut tried: Vec<(f64, f64)> = vec![];
+    let mut whole: Option<Made> = None;
+    let mut ask = stars;
+    for _ in 0..3 {
+        let made = run(ask, trial, "AIで難しさを合わせています")?;
+        let got = made.stars / share;
+        let better = tried.iter().all(|t| (got - stars).abs() < (t.1 - stars).abs());
+        tried.push((ask, got));
+        if trial.is_none() && better {
+            whole = Some(made);
+        }
+        let next = next_ask(&tried, stars);
+        if (got - stars).abs() < 0.3 || (next - ask).abs() < 0.2 {
+            break;
+        }
+        ask = next;
+    }
+    match whole {
+        Some(m) => Ok(m),
+        None => {
+            let miss = |t: &&(f64, f64)| (t.1 - stars).abs();
+            let best = tried.iter().min_by(|a, b| miss(a).total_cmp(&miss(b))).unwrap();
+            run(best.0, None, "AIで生成中")
+        }
+    }
+}
+
+/// これまでの (指示, 結果) から、次の指示を決める。
+fn next_ask(tried: &[(f64, f64)], stars: f64) -> f64 {
+    let (ask, got) = *tried.last().unwrap();
+    // 指示を1上げても★は1も上がらないことが多い。2回目からは実際の効き方を使う
+    let slope = match tried {
+        [.., a, b] if (b.0 - a.0).abs() > 0.1 => ((b.1 - a.1) / (b.0 - a.0)).clamp(0.35, 1.5),
+        _ => 0.8,
+    };
+    (ask + (stars - got) / slope).clamp(1.0, 10.0)
+}
+
+/// いちばん盛り上がる所（ms）
+pub fn busiest(song: &Song) -> (i32, i32) {
+    let loud = &song.features.loud;
+    let (n, from) = ((TRIAL * FPS) as usize, (song.start * FPS) as usize);
+    let to = ((song.end * FPS) as usize).min(loud.len());
+    let mut sum: f64 = loud[from..from + n].iter().map(|v| *v as f64).sum();
+    let (mut best, mut at) = (sum, from);
+    for i in from + 1..=to - n {
+        sum += loud[i + n - 1] as f64 - loud[i - 1] as f64;
+        if sum > best {
+            (best, at) = (sum, i);
+        }
+    }
+    let start = song.kiai.iter().map(|k| k.0).find(|k| k + TRIAL < song.end).unwrap_or(at as f64 / FPS);
+    ((start * 1000.0) as i32, ((start + TRIAL) * 1000.0) as i32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    stars: f64,
+    ask: f64,
+    opt: &Options,
+    range: Option<(i32, i32)>,
+    tell: &dyn Fn(usize),
+) -> Result<Made> {
+    let mut shell = timing_shell(song, stars, opt);
+    shell.timing.retain(|p| p.uninherited);
+    let order = tokens::Order {
+        stars: ask,
+        year: 2022,
+        hitsounds: true,
+        slider_multiplier: shell.slider_multiplier,
+        cs: shell.cs,
+        song_length: audio.len() as f64 * 1000.0 / decode::RATE as f64,
+    };
+    let reds: Vec<_> = shell.timing.iter().map(|p| (p.time, p.beat_length, p.meter)).collect();
+    let timing = decode::timing_track(&reds, order.song_length);
+    let windows = decode::windows(audio.len(), range);
+    let mut rng = fastrand::Rng::with_seed(opt.seed);
+    let mut told = 0;
+    let events = decode::run(&order, &timing, &windows, range, |i, prompt, rules| {
+        if model.stop.load(Relaxed) {
+            bail!("中止しました");
+        }
+        let mut since = None;
+        let got = model.write(&audio[windows[i].sample.min(audio.len())..], prompt, rules, |logits| {
+            rules.apply(logits, since, decode::TEMPERATURE);
+            let t = decode::sample(logits, decode::TOP_P, &mut rng);
+            if tokens::TIME.contains(&t) {
+                since = Some(t);
+            }
+            t
+        });
+        let percent = (i + 1) * 100 / windows.len();
+        if percent / 5 > told {
+            told = percent / 5;
+            tell(percent);
+        }
+        got
+    })?;
+    let mut bm = post::assemble(&shell, &events, &song.kiai);
+    if bm.objects.is_empty() {
+        bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
+    }
+    set_breaks(&mut bm);
+    let issues = check::problems(&bm, song.features.duration * 1000.0);
+    Ok(Made { stars: check::stars(&bm)?, target: stars, beatmap: bm, issues, borrowed: 0.0, ask })
+}
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +245,13 @@ mod tests {
         }
         assert!(rounded * 50 <= want.objects.len(), "長さの違うスライダーが多すぎる: {rounded}");
         assert!(moved * 10 < want.objects.len(), "寄せたノーツが多すぎる: {moved}");
+    }
+
+    #[test]
+    fn ask_follows_the_measured_response() {
+        assert!((next_ask(&[(5.0, 4.2)], 5.0) - 6.0).abs() < 1e-9);
+        assert!((next_ask(&[(5.0, 4.0), (6.0, 4.5)], 5.0) - 7.0).abs() < 1e-9);
+        assert_eq!(next_ask(&[(5.0, 2.0), (9.0, 2.1)], 5.0), 10.0);
     }
 
     #[test]
