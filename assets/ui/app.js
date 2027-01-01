@@ -93,7 +93,7 @@ function setAll(v) {
 function setNames(n) {
   Object.assign(song, { title: n.title, artist: n.artist, title_ascii: n.title_ascii, artist_ascii: n.artist_ascii });
   $("title").value = n.title; $("artist").value = n.artist; $("titleAscii").value = n.title_ascii; $("artistAscii").value = n.artist_ascii;
-  $("moreText").textContent = `英字の名前と背景: ${n.artist_ascii || "Unknown"} - ${n.title_ascii || "Untitled"}`;
+  $("moreText").textContent = `英字の名前と背景: ${n.artist_ascii || "（未入力）"} - ${n.title_ascii || "（未入力）"}`;
 }
 function setBack(on) {
   song.background = on; $("backImage").hidden = $("backClear").hidden = !on; $("backNone").hidden = on;
