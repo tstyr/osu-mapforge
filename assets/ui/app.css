@@ -74,8 +74,10 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 button { background: var(--sheet); border: 1.5px solid var(--line); border-radius: 8px; padding: 5px 8px; cursor: pointer; }
 button:hover:enabled { border-color: var(--ink); }
 button:disabled { cursor: default; opacity: .5; }
-.also { display: flex; align-items: center; gap: 8px; }
 .check { display: flex; gap: 6px; align-items: center; margin-right: 10px; }
+.also { display: flex; gap: 6px; margin-left: auto; white-space: nowrap; }
+.also .check { gap: 4px; margin: 0; }
+.also input { margin: 0; }
 .check input, .engines input { accent-color: var(--ink); }
 .hint { color: var(--soft); margin: 4px 0 0; font-size: 13px; }
 .grow { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
