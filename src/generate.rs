@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{self, FPS, Features, METER, Tempo};
 use crate::audio;
 use crate::check;
-use crate::mania;
 use crate::math::*;
-use crate::osufile::{Beatmap, CLAP, FINISH, MANIA, TimingPoint};
+use crate::osufile::{Beatmap, CLAP, FINISH, Mode, TimingPoint};
 use crate::placement::{Note, Placer};
 use crate::rhythm::{self, CIRCLE, Grid, HEAD, HOLD, Listener, NONE, REPEAT, TAIL, is_hit};
 use crate::style::Style;
+use crate::{catch, mania, taiko};
 
 /// 実譜面の★ごとの中央値
 const STAR_KEYS: [f64; 10] = [1.2, 1.8, 2.25, 2.85, 3.6, 4.35, 5.0, 5.65, 6.5, 8.0];
@@ -37,15 +37,8 @@ fn lookup(table: &[f64; 10], stars: f64) -> f64 {
     interp(stars, &STAR_KEYS, table)
 }
 
-fn lookup1(table: &[f64; 10], stars: f64) -> f64 {
+pub(crate) fn lookup1(table: &[f64; 10], stars: f64) -> f64 {
     (lookup(table, stars) * 10.0).round() / 10.0
-}
-
-pub fn level_name(stars: f64) -> &'static str {
-    [(2.0, "Easy"), (2.7, "Normal"), (4.0, "Hard"), (5.3, "Insane"), (6.5, "Extra")]
-        .iter()
-        .find(|l| stars < l.0)
-        .map_or("Expert+", |l| l.1)
 }
 
 /// 解析済みの曲。難易度をいくつ作っても解析は1回で済む。
@@ -193,8 +186,7 @@ pub struct Options {
     pub density: f64,
     /// スライダー率（osu!mania では長押しの率）。None なら手本か標準値
     pub slider: Option<f64>,
-    /// osu!mania の鍵数。None なら osu!standard
-    pub keys: Option<u8>,
+    pub mode: Mode,
     /// AI: ★が狙いから外れたら、近いものができるまで何回か作り直す
     pub careful: bool,
 }
@@ -207,7 +199,7 @@ impl Default for Options {
             seed: 1,
             density: 1.0,
             slider: None,
-            keys: None,
+            mode: Mode::Std,
             careful: false,
         }
     }
@@ -251,11 +243,14 @@ fn energy_curve(song: &Song, g: &Grid) -> Vec<f64> {
 }
 
 pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> Result<Made> {
-    if let Some(keys) = opt.keys {
-        if opt.engine == Engine::Style {
-            bail!("手本は osu!standard 専用です。osu!mania はルールかAIで作ってください");
-        }
-        return mania::make_map(song, keys, stars, opt, log);
+    if opt.mode != Mode::Std && opt.engine == Engine::Style {
+        bail!("手本は osu! の譜面専用です。{} はルールかAIで作ってください", opt.mode.label());
+    }
+    match opt.mode {
+        Mode::Std => {}
+        Mode::Taiko => return taiko::make_map(song, stars, opt, log),
+        Mode::Catch => return catch::make_map(song, stars, opt, log),
+        Mode::Mania(keys) => return mania::make_map(song, keys, stars, opt, log),
     }
     let stars = stars.clamp(1.0, 9.0);
     let f = &song.features;
@@ -326,7 +321,8 @@ pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
     let mut bm = Beatmap {
         title: song.title.clone(),
         artist: song.artist.clone(),
-        version: level_name(stars).into(),
+        version: opt.mode.level(stars),
+        mode: opt.mode.id(),
         ar: lookup1(&AR, stars),
         od: lookup1(&OD, stars),
         cs: lookup1(&CS, stars),
@@ -335,11 +331,15 @@ pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
         timing: red_lines(&song.tempo),
         ..Default::default()
     };
-    if let Some(keys) = opt.keys {
-        (bm.mode, bm.cs, bm.slider_multiplier) = (MANIA, keys as f64, 1.4);
-        (bm.od, bm.hp) = (lookup1(&MANIA_OD, stars), lookup1(&MANIA_HP, stars));
-        bm.ar = 5.0; // mania では使われない
-        bm.version = mania::name(keys as i32, stars);
+    match opt.mode {
+        Mode::Std => {}
+        Mode::Taiko => taiko::settings(&mut bm, stars),
+        Mode::Catch => catch::settings(&mut bm, stars),
+        Mode::Mania(keys) => {
+            (bm.cs, bm.slider_multiplier) = (keys as f64, 1.4);
+            (bm.od, bm.hp) = (lookup1(&MANIA_OD, stars), lookup1(&MANIA_HP, stars));
+            bm.ar = 5.0; // mania では使われない
+        }
     }
     add_kiai(&mut bm, &song.kiai);
     let first = segments[0].time;

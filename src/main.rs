@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mapforge::ai::{self, Device, Ruleset};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
-use mapforge::project::{self, Maker, Project, with_keys};
+use mapforge::osufile::Mode;
+use mapforge::project::{self, Maker, Project, Set, plan};
 use mapforge::roman::romanize;
 use mapforge::style::Style;
 use mapforge::{background, check, paths, video, web};
@@ -41,15 +42,13 @@ enum Cmd {
     },
     /// AIを使えるようにする（約 0.9GB をダウンロード）
     AiSetup {
-        /// osu!mania 用のAI
-        #[arg(long)]
-        mania: bool,
+        #[command(flatten)]
+        which: Which,
     },
     /// AIがこのPCで正しく動くかと、その速さを確かめる
     AiTest {
-        /// osu!mania 用のAI
-        #[arg(long)]
-        mania: bool,
+        #[command(flatten)]
+        which: Which,
         #[command(flatten)]
         on: Where,
     },
@@ -102,20 +101,21 @@ enum How {
 #[derive(Args)]
 struct Make {
     audio: PathBuf,
-    /// 目標の★。省略すると Easy〜Extra の5つ
+    /// 目標の★。いくつでも並べられる。省略すると Easy〜Extra の5つ
     #[arg(long, num_args = 1..)]
     stars: Vec<f64>,
-    /// 作り方。省略すると style（osu!mania では rule）
+    /// 遊び方。並べると1つのセットにまとめて作る（osu, taiko, catch, 4k〜10k）。
+    /// 「4k:2.3,3.5」のように書くと、その遊び方だけ別の★にできる
+    #[arg(long, num_args = 1.., default_value = "osu", value_parser = parse_set)]
+    mode: Vec<Set>,
+    /// 「--mode 4k」などと同じ
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u8).range(4..=10), conflicts_with = "mode")]
+    keys: Option<u8>,
+    /// 作り方。省略すると style（osu! 以外の譜面は、そのとき rule）
     #[arg(long, value_enum)]
     engine: Option<How>,
-    /// osu!mania の譜面を、この鍵数で作る（4〜10）
-    #[arg(long, value_parser = clap::value_parser!(u8).range(4..=10), group = "mania")]
-    keys: Option<u8>,
-    /// osu! の譜面に続けて、osu!mania の譜面もこの鍵数で作る（例: --also 4 7）
-    #[arg(long, num_args = 1.., value_parser = clap::value_parser!(u8).range(4..=10), group = "mania")]
-    also: Vec<u8>,
     /// osu!mania の長押しの割合（0〜1）
-    #[arg(long, requires = "mania")]
+    #[arg(long)]
     holds: Option<f64>,
     /// 手本の名前か .npz のパス
     #[arg(long, default_value = "default")]
@@ -185,40 +185,37 @@ fn make(a: Make) -> Result<()> {
         p.song.div
     );
     anyhow::ensure!(a.holds.is_none_or(|h| (0.0..=1.0).contains(&h)), "--holds は 0〜1 で指定してください");
-    let engine = match a.engine.unwrap_or(if a.keys.is_some() { How::Rule } else { How::Style }) {
+    let engine = match a.engine.unwrap_or(How::Style) {
         How::Rule => Engine::Rule,
         How::Style => Engine::Style,
         How::Ai => Engine::Ai,
     };
+    let usual = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
+    let mut sets = a.keys.map_or(a.mode, |k| vec![(Mode::Mania(k), vec![])]);
+    sets.iter_mut().filter(|s| s.1.is_empty()).for_each(|s| s.1 = usual.clone());
+    let mania = sets.iter().any(|s| s.0.keys().is_some());
+    anyhow::ensure!(a.holds.is_none() || mania, "--holds は osu!mania の譜面を作るときだけ使えます");
     let mut style = None;
-    if engine == Engine::Style && a.keys.is_none() {
+    if engine == Engine::Style && sets.iter().any(|s| s.0 == Mode::Std) {
         style = paths::find_style(&a.style)?.map(|f| Style::load(&f)).transpose()?.map(Arc::new);
         if style.is_none() {
             println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
         }
     }
-    let opt = Options {
-        engine,
-        style,
-        seed: a.seed,
-        density: a.density,
-        slider: a.holds.filter(|_| a.keys.is_some()),
-        keys: a.keys,
-        careful: a.careful,
-    };
-    let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
+    let first =
+        Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
+    let todo = plan(&first, sets, a.holds, ai::setup::ready);
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
     let show = a.verbose || engine == Engine::Ai;
-    let mania_ai = ai::setup::ready(Ruleset::Mania);
-    if engine == Engine::Ai && !a.also.is_empty() && !mania_ai {
-        println!(
-            "osu!mania 用のAIが無いので、osu!mania の譜面はルールで作ります（mapforge ai-setup --mania で入れられます）"
-        );
-    }
-    let sets = with_keys(opt, &a.also, a.holds, mania_ai);
-    for (opt, x) in sets.iter().flat_map(|o| stars.iter().map(move |x| (o, *x))) {
-        let m = maker.make(&p, x, opt, &|s| {
+    let mut told = None;
+    for (opt, x) in todo {
+        if engine == Engine::Ai && opt.engine != Engine::Ai && told != Some(opt.mode) {
+            let n = Ruleset::of(opt.mode).name();
+            println!("{n} 用のAIがまだ無いので、ルールで作ります（mapforge ai-setup {n} で入れられます）");
+            told = Some(opt.mode);
+        }
+        let m = maker.make(&p, x, &opt, &|s| {
             if show {
                 println!("  {s}");
             }
@@ -244,8 +241,33 @@ fn make(a: Make) -> Result<()> {
     Ok(())
 }
 
-fn ruleset(mania: bool) -> Ruleset {
-    if mania { Ruleset::Mania } else { Ruleset::Std }
+/// 「4k」か「4k:2.3,3.5」
+fn parse_set(s: &str) -> Result<Set, String> {
+    let (mode, stars) = s.split_once(':').unwrap_or((s, ""));
+    let star = |x: &str| x.trim().parse().map_err(|_| format!("「{x}」は★の数ではありません"));
+    let stars = stars.split(',').filter(|x| !x.trim().is_empty()).map(star).collect::<Result<_, _>>()?;
+    Ok((mode.parse()?, stars))
+}
+
+/// 名前か、前の版の --mania で選ぶ
+#[derive(Args)]
+struct Which {
+    /// どの遊び方のAIか: osu, taiko, catch, mania
+    #[arg(default_value = "osu", value_parser = parse_rules)]
+    rules: Ruleset,
+    #[arg(long, hide = true, conflicts_with = "rules")]
+    mania: bool,
+}
+
+impl Which {
+    fn get(&self) -> Ruleset {
+        if self.mania { Ruleset::Mania } else { self.rules }
+    }
+}
+
+fn parse_rules(s: &str) -> Result<Ruleset, String> {
+    let found = Ruleset::ALL.into_iter().find(|r| r.name() == s);
+    found.ok_or("osu、taiko、catch、mania のどれかにしてください".into())
 }
 
 fn read(f: &Path) -> Result<Vec<u8>> {
@@ -302,11 +324,10 @@ fn main() {
                 Ok(())
             }
             Some(Cmd::Video { osz, version, skin, out }) => video(osz, version, skin, out),
-            Some(Cmd::AiSetup { mania }) => ai::setup::setup(ruleset(mania), &Default::default(), &say),
-            Some(Cmd::AiTest { mania, on }) => {
-                let rules = ruleset(mania);
-                let flag = if mania { " --mania" } else { "" };
-                anyhow::ensure!(ai::setup::ready(rules), "先に mapforge ai-setup{flag} を実行してください");
+            Some(Cmd::AiSetup { which }) => ai::setup::setup(which.get(), &Default::default(), &say),
+            Some(Cmd::AiTest { which, on }) => {
+                let (rules, n) = (which.get(), which.get().name());
+                anyhow::ensure!(ai::setup::ready(rules), "先に mapforge ai-setup {n} を実行してください");
                 let mut m = ai::Model::open(rules, on.device(), &say)?;
                 let off = m.self_test(usize::MAX)?;
                 println!("計算は正しいです（正解とのずれ {off:.2}、1 まで許容）");

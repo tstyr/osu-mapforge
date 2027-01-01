@@ -1,8 +1,8 @@
 //! モデルが書いた出来事の列 → 譜面。
 
-use super::mania;
 use super::tokens::{Event, Kind};
-use crate::osufile::{self, Beatmap, HitObject, P, TimingPoint, control_path, dist, fit_inside};
+use super::{mania, taiko};
+use crate::osufile::{self, Beatmap, HitObject, Mode, P, TimingPoint, control_path, dist, fit_inside};
 
 /// 座標は 32px のマス + 2px 刻みの補正で書かれている。マスは左上 (-256, -256) から 33 列
 const CELL: i32 = 32;
@@ -137,6 +137,11 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
     for (a, b) in kiai {
         let ms = |t: &f64| (t * 1000.0).round() as i32;
         changes.extend([(ms(a), Change::Kiai(true)), (ms(b), Change::Kiai(false))]);
+    }
+    if bm.game() == Mode::Taiko {
+        bm.objects = taiko::notes(events, &bm.timing);
+        add_green_lines(&mut bm, changes);
+        return bm;
     }
     if let Some(keys) = bm.keys() {
         bm.objects = notes(events, &bm.timing, keys);

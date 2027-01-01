@@ -7,6 +7,7 @@ pub mod mel;
 pub mod model;
 mod post;
 pub mod setup;
+mod taiko;
 pub mod tokens;
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -17,8 +18,8 @@ use anyhow::{Result, bail};
 use crate::analysis::{FPS, Features};
 use crate::audio::Audio;
 use crate::check;
-use crate::generate::{Made, Options, Song, level_name, quiet_limit, set_breaks, timing_shell};
-use crate::osufile::{Beatmap, HitObject, Kind};
+use crate::generate::{Made, Options, Song, quiet_limit, set_breaks, timing_shell};
+use crate::osufile::{Beatmap, HitObject, Kind, Mode};
 pub use model::{Device, Model};
 pub use tokens::Ruleset;
 
@@ -50,8 +51,7 @@ const CLOSE: f64 = 0.35;
 /// 「★を合わせる」(`Options::careful`) で、全体を作る回数の上限と、作り直しをやめる差
 const CAREFUL_TRIES: usize = 4;
 const CAREFUL_CLOSE: f64 = 0.3;
-/// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない。
-/// AIは指示を 0.5 刻みでしか区別しないので、端数は付けずに頼む
+/// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない
 const SLOPE: f64 = 0.93;
 const MIN_ASK: f64 = 1.0;
 const MAX_ASK: f64 = 8.0;
@@ -79,8 +79,8 @@ pub struct Known {
     song: Weak<Features>,
     /// 拍の区間 (始まり, 1拍)
     beats: Vec<(f64, f64)>,
-    /// mania の鍵数と長押しの率
-    game: Option<(u8, Option<f64>)>,
+    /// 遊び方と長押しの率
+    game: (Mode, Option<f64>),
     pairs: Vec<(f64, f64)>,
 }
 
@@ -93,7 +93,7 @@ impl Known {
     fn of(&mut self, song: &Song, opt: &Options) -> &mut Self {
         let now = Arc::downgrade(&song.features);
         let beats: Vec<_> = song.tempo.segments.iter().map(|s| (s.time, s.beat_length)).collect();
-        let game = opt.keys.map(|k| (k, opt.slider));
+        let game = (opt.mode, opt.slider);
         if !self.song.ptr_eq(&now) || self.beats != beats || self.game != game {
             *self = Self { song: now, beats, game, pairs: vec![] };
         }
@@ -153,7 +153,7 @@ pub fn make_map_knowing(
     }
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
-    let lift = if opt.keys.is_some() { LIFT } else { 0.0 };
+    let lift = if opt.mode.keys().is_some() { LIFT } else { 0.0 };
     let plan = Plan { stars, lift, trial: trial.is_some(), careful: opt.careful };
     plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
@@ -199,13 +199,18 @@ impl Plan {
         mut run: impl FnMut(Try) -> Result<(T, f64, f64)>,
     ) -> Result<T> {
         let (stars, aim) = (self.stars, self.stars + self.lift);
+        // AIは指示を 0.5 刻みに切り捨てて読む。その分低くならないよう、あとで下げられるときは丸めて頼む
+        let next_ask = |tried: &[_]| {
+            let ask = next_ask(tried, aim);
+            if self.lift > 0.0 { (ask * 2.0).round() / 2.0 } else { ask }
+        };
         let near = known.near(aim);
-        let mut ask = next_ask(&near, aim);
+        let mut ask = next_ask(&near);
         let mut tried = vec![];
         for _ in 0..if self.trial && near.is_empty() { TRIES } else { 0 } {
             let got = run(Try { ask, round: None })?.1;
             tried.push((ask, got));
-            let next = next_ask(&tried, aim);
+            let next = next_ask(&tried);
             let settled = (got - aim).abs() < CLOSE || (next - ask).abs() < 0.3;
             ask = next;
             if settled {
@@ -238,7 +243,7 @@ impl Plan {
             if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
                 best = Some((made, got, k));
             }
-            let next = next_ask(&tried, aim);
+            let next = next_ask(&tried);
             // 指示を変えられないのに大きく外れているなら、この曲では届かない
             let stuck = (next - ask).abs() < if self.careful { 0.05 } else { 0.3 };
             if k + 1 == rounds || miss < close || stuck && (!self.careful || miss > 1.0) {
@@ -259,7 +264,7 @@ impl Plan {
 /// 効き方の傾きは測定値に固定し、曲ごとのずれだけを平均から求める。
 fn next_ask(tried: &[(f64, f64)], stars: f64) -> f64 {
     let shift = tried.iter().map(|t| t.1 - SLOPE * t.0).sum::<f64>() / tried.len().max(1) as f64;
-    ((stars - shift) / SLOPE * 2.0).round().clamp(MIN_ASK * 2.0, MAX_ASK * 2.0) / 2.0
+    ((stars - shift) / SLOPE).clamp(MIN_ASK, MAX_ASK)
 }
 
 /// いちばん盛り上がる所（ms）
@@ -277,6 +282,16 @@ pub fn busiest(song: &Song) -> (i32, i32) {
     }
     let start = song.kiai.iter().map(|k| k.0).find(|k| k + TRIAL < song.end).unwrap_or(at as f64 / FPS);
     ((start * 1000.0) as i32, ((start + TRIAL) * 1000.0) as i32)
+}
+
+fn game(mode: Mode, holds: Option<f64>, shell: &Beatmap) -> tokens::Game {
+    let (slider_multiplier, cs) = (shell.slider_multiplier, shell.cs);
+    match mode {
+        Mode::Std => tokens::Game::Std { slider_multiplier, cs },
+        Mode::Taiko => tokens::Game::Taiko,
+        Mode::Catch => tokens::Game::Catch { slider_multiplier, cs },
+        Mode::Mania(keys) => tokens::Game::Mania { keys, holds },
+    }
 }
 
 /// 1回作る。仕上げたものと、仕上げる前の★を返す。
@@ -297,10 +312,7 @@ fn attempt(
         stars: ask,
         year: 2022,
         hitsounds: true,
-        game: match opt.keys {
-            Some(keys) => tokens::Game::Mania { keys, holds: opt.slider },
-            None => tokens::Game::Std { slider_multiplier: shell.slider_multiplier, cs: shell.cs },
-        },
+        game: game(opt.mode, opt.slider, &shell),
         song_length: audio.len() as f64 * 1000.0 / decode::RATE as f64,
     };
     let reds: Vec<_> = shell.timing.iter().map(|p| (p.time, p.beat_length, p.meter)).collect();
@@ -316,7 +328,7 @@ fn attempt(
             bail!("中止しました");
         }
         let mut since = None;
-        let mut guard = opt.keys.map(|k| mania::Guard::new(k, prompt));
+        let mut guard = opt.mode.keys().map(|k| mania::Guard::new(k, prompt));
         let got = model.write(&audio[windows[i].sample.min(audio.len())..], prompt, rules, |logits| {
             if let Some(g) = &guard {
                 g.apply(logits);
@@ -347,7 +359,7 @@ fn attempt(
         bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
     }
     set_breaks(&mut bm);
-    if opt.keys.is_some() {
+    if opt.mode.keys().is_some() {
         crate::mania::even_scroll(&mut bm);
     }
     let raw = check::stars(&bm)?;
@@ -359,10 +371,7 @@ fn attempt(
     }
     let mut issues = check::problems(&bm, song.features.duration * 1000.0);
     // 狙いどおりとは限らないので、結果で名付ける
-    bm.version = match bm.keys() {
-        Some(k) => crate::mania::name(k, got),
-        None => level_name(got).into(),
-    };
+    bm.version = opt.mode.level(got);
     if range.is_none() && (got - stars).abs() > 0.7 {
         issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
     }
@@ -435,8 +444,7 @@ mod tests {
 
     /// 本家 (PyTorch版) の実行記録: 各窓の前置きと出力、最後にできた譜面。
     /// 同じ出力をもらったとき、同じ前置きを作り、同じ譜面に組み立てられるかを見る。
-    /// keys があれば mania。
-    fn replay(file: &str, name: &str, keys: Option<u8>) {
+    fn replay(file: &str, name: &str, mode: Mode) {
         let mut z = Npz::read(std::fs::File::open(file).unwrap()).unwrap();
         let mut ints = |k: &str| z.take(&format!("{name}.{k}")).unwrap().i64();
         let (prompts, outs) = (ints("prompts"), ints("outs"));
@@ -452,10 +460,7 @@ mod tests {
             stars: info[0],
             year: 2022,
             hitsounds: false,
-            game: match keys {
-                Some(keys) => tokens::Game::Mania { keys, holds: Some(info[5]).filter(|h| *h >= 0.0) },
-                None => tokens::Game::Std { slider_multiplier: shell.slider_multiplier, cs: shell.cs },
-            },
+            game: game(mode, info.get(5).copied().filter(|h| *h >= 0.0), &shell),
             song_length: samples as f64 / 16.0,
         };
         let range = (info[2] >= 0.0).then_some((info[2] as i32, info[3] as i32));
@@ -474,7 +479,7 @@ mod tests {
         })
         .unwrap();
         let got = post::assemble(&shell, &events, &[]);
-        let Some(keys) = keys else { return same_map(&got, &want) };
+        let Some(keys) = mode.keys() else { return same_map(&got, &want) };
         let notes = |m: &Beatmap| {
             let mut v = m.objects.clone();
             v.iter_mut().for_each(|o| o.x = o.column(keys as i32)); // x の丸め方だけは違ってよい
@@ -520,10 +525,8 @@ mod tests {
     fn ask_learns_the_song() {
         assert!((next_ask(&[], 4.65) - 5.0).abs() < 1e-9);
         // 1つ分低く出る曲では、その分だけ高く頼む
-        assert!(next_ask(&[(5.0, 3.65)], 4.65) == 6.0);
+        assert!((next_ask(&[(5.0, 3.65)], 4.65) - (5.0 + 1.0 / SLOPE)).abs() < 1e-9);
         assert_eq!(next_ask(&[(8.0, 5.0)], 7.0), MAX_ASK);
-        // AIが区別できる 0.5 刻みで頼む
-        assert!((10..80).all(|i| (next_ask(&[], i as f64 / 10.0) * 2.0).fract() == 0.0));
     }
 
     /// 打点が 2〜12 秒と 16〜26 秒に鳴り、26〜36 秒は小さく鳴って、40 秒まで無音の曲
@@ -707,7 +710,8 @@ mod tests {
             // 仕上げで 0.6 下がる
             Ok((t.round, 4.5, if t.round.is_some() { 3.9 } else { 0.0 }))
         });
-        assert_eq!((asked, made.unwrap()), (vec![next_ask(&[], 4.5); 2], Some(0)));
+        // AIが区別できる 0.5 刻みで頼む
+        assert_eq!((asked, made.unwrap()), (vec![5.0; 2], Some(0)));
         // 覚えるのは、AIが作ったままの★
         assert!(known.pairs.iter().all(|p| p.1 == 4.5));
     }
@@ -730,11 +734,11 @@ mod tests {
 
         // 遊び方が違えば使わない
         k.add(3.0, 3.0);
-        let mania = Options { keys: Some(4), ..Default::default() };
+        let mania = Options { mode: Mode::Mania(4), ..Default::default() };
         let (s, song) = (song_with_rests(), &mut k);
         song.of(&s, &mania).add(3.0, 3.0);
         assert_eq!(song.of(&s, &mania).pairs.len(), 1);
-        assert!(song.of(&s, &Options { keys: Some(7), ..Default::default() }).pairs.is_empty());
+        assert!(song.of(&s, &Options { mode: Mode::Mania(7), ..Default::default() }).pairs.is_empty());
 
         // 覚えがあれば試作をせず、その分を見込んで頼む
         k.add(4.0, 3.0);
@@ -750,14 +754,15 @@ mod tests {
 
     #[test]
     fn replays_the_original() {
-        replay("tests/data/ai_replay.npz", "clip6", None);
-        replay("tests/data/ai_replay.npz", "clip2", None);
-        replay("tests/data/mania_replay.npz", "mania4", Some(4));
-        replay("tests/data/mania_replay.npz", "mania7", Some(7));
+        replay("tests/data/ai_replay.npz", "clip6", Mode::Std);
+        replay("tests/data/ai_replay.npz", "clip2", Mode::Std);
+        replay("tests/data/mania_replay.npz", "mania4", Mode::Mania(4));
+        replay("tests/data/mania_replay.npz", "mania7", Mode::Mania(7));
+        replay("tests/data/catch_replay.npz", "catch", Mode::Catch);
         let more = ".local/golden/replay_full.npz"; // 手元にだけある長い記録
         if std::path::Path::new(more).exists() {
-            replay(more, "full", None);
-            replay(more, "clip", None);
+            replay(more, "full", Mode::Std);
+            replay(more, "clip", Mode::Std);
         }
     }
 }

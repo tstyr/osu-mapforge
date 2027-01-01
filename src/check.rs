@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 
-use crate::osufile::{Beatmap, HEIGHT, Kind, WIDTH, curve_path};
+use crate::osufile::{Beatmap, HEIGHT, Kind, Mode, WIDTH, curve_path};
+use crate::{catch, taiko};
 
 fn load(text: &str) -> Result<rosu_pp::Beatmap> {
     rosu_pp::Beatmap::from_bytes(text.as_bytes()).context("★を計算できない譜面です")
@@ -74,5 +75,10 @@ pub fn problems(bm: &Beatmap, audio_ms: f64) -> Vec<String> {
     if bm.objects.iter().map(|o| o.end()).max().unwrap_or(0) as f64 > audio_ms {
         out.push("曲が終わった後にノーツがある".into());
     }
+    out.extend(match bm.game() {
+        Mode::Taiko => taiko::problems(bm),
+        Mode::Catch => catch::problems(bm),
+        Mode::Std | Mode::Mania(_) => vec![],
+    });
     out
 }

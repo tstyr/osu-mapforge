@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::ai::{self, Device, Job, Known, Model, Ruleset};
 use crate::background;
 use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
-use crate::osufile::{Beatmap, TimingPoint, pack_osz, safe_name};
+use crate::osufile::{Beatmap, Mode, TimingPoint, pack_osz, safe_name};
 use crate::paths;
 
 const NOBODY: &str = "mapforge";
@@ -108,24 +108,40 @@ pub struct Maker {
     known: Known,
 }
 
-/// 1回の注文で作るものの一覧。first に続けて、同じ曲の osu!mania の譜面を also の鍵数ごとに作る。
-/// 手本は osu! の譜面専用で、osu!mania 用のAIは別に入れるものなので、使えないときはルールで作る。
-pub fn with_keys(first: Options, also: &[u8], holds: Option<f64>, mania_ai: bool) -> Vec<Options> {
-    let mut also = also.to_vec();
-    also.sort();
-    also.dedup();
-    let ai = first.engine == Engine::Ai;
-    let extra = also.into_iter().map(|k| Options {
-        engine: if ai && mania_ai { Engine::Ai } else { Engine::Rule },
-        style: None,
-        keys: Some(k),
-        slider: holds,
-        // AIは量の指示を受け付けないので、代わりにルールで作るときも標準にする
-        density: if ai { 1.0 } else { first.density },
-        ..first.clone()
-    });
-    let extra: Vec<_> = extra.collect();
-    std::iter::once(first).chain(extra).collect()
+/// 1つの遊び方と、作る難易度の★
+pub type Set = (Mode, Vec<f64>);
+
+/// 1回の注文で作るものを、作る順に並べる。first は遊び方によらない設定。holds は長押しの割合。
+/// 手本は osu! の譜面専用で、AIは遊び方ごとに入れるものなので、osu! 以外で使えないときはルールで作る。
+pub fn plan(
+    first: &Options,
+    mut sets: Vec<Set>,
+    holds: Option<f64>,
+    ready: impl Fn(Ruleset) -> bool,
+) -> Vec<(Options, f64)> {
+    sets.sort_by_key(|s| s.0); // 同じモデルを続けて使う
+    let mut out: Vec<(Options, f64)> = vec![];
+    for (mode, mut stars) in sets {
+        stars.sort_by(f64::total_cmp);
+        let ai = first.engine == Engine::Ai;
+        let by_rule = mode != Mode::Std && !(ai && ready(Ruleset::of(mode)));
+        for x in stars {
+            // 同じ★をいくつも頼まれたら、別の譜面にする
+            let same = out.iter().filter(|o| o.0.mode == mode && o.1 == x).count() as u64;
+            let opt = Options {
+                engine: if by_rule { Engine::Rule } else { first.engine },
+                style: first.style.clone().filter(|_| mode == Mode::Std),
+                seed: first.seed + 101 * same,
+                mode,
+                slider: holds.filter(|_| mode.keys().is_some()),
+                // AIは量の指示を受け付けないので、代わりにルールで作るときも標準にする
+                density: if ai && by_rule { 1.0 } else { first.density },
+                careful: first.careful,
+            };
+            out.push((opt, x));
+        }
+    }
+    out
 }
 
 impl Maker {
@@ -168,10 +184,9 @@ impl Maker {
         self.model.take_if(|m| m.rules != rules);
         if self.model.is_none() {
             if !ai::setup::ready(rules) {
-                let (game, flag) =
-                    if rules == Ruleset::Mania { ("osu!mania 用の", " --mania") } else { ("", "") };
+                let n = rules.name();
                 bail!(
-                    "{game}AIの準備がまだです。画面の「AIを使えるようにする」か、mapforge ai-setup{flag} を実行してください"
+                    "{n} 用のAIの準備がまだです。画面の「AIを使えるようにする」か、mapforge ai-setup {n} を実行してください"
                 );
             }
             log("AIを起動しています");
@@ -188,7 +203,7 @@ impl Maker {
         }
         if opt.engine == Engine::Ai {
             let mut known = std::mem::take(&mut self.known);
-            let made = self.with_ai(Ruleset::of(opt.keys), log, |m| {
+            let made = self.with_ai(Ruleset::of(opt.mode), log, |m| {
                 ai::make_map_knowing(m, &p.song, &p.listen, stars, opt, Job::Whole, &mut known, log)
             });
             self.known = known;
@@ -210,7 +225,7 @@ impl Maker {
             bail!("拍を変えた後は、先に全体を作り直してください");
         }
         let new = if opt.engine == Engine::Ai {
-            self.with_ai(Ruleset::of(opt.keys), log, |m| {
+            self.with_ai(Ruleset::of(opt.mode), log, |m| {
                 let job = Job::Part { start, end, ask: old.ask };
                 ai::make_map(m, &p.song, &p.listen, old.target, opt, job, log)
             })?
@@ -235,21 +250,29 @@ mod tests {
     }
 
     #[test]
-    fn adds_mania_sets() {
-        let first = |engine| Options { engine, density: 1.3, careful: true, seed: 9, ..Default::default() };
-        let show = |v: Vec<Options>| -> Vec<_> {
-            assert!(v.iter().all(|o| o.careful && o.seed == 9));
-            v.into_iter().map(|o| (o.engine, o.keys, o.slider, o.density)).collect()
-        };
+    fn plans_every_mode() {
         use Engine::*;
-        let got = show(with_keys(first(Style), &[7, 4, 7], Some(0.3), true));
-        let keys = |k, d| (Rule, Some(k), Some(0.3), d);
-        assert_eq!(got, [(Style, None, None, 1.3), keys(4, 1.3), keys(7, 1.3)]);
-        let got = show(with_keys(first(Ai), &[4], None, true));
-        assert_eq!(got, [(Ai, None, None, 1.3), (Ai, Some(4), None, 1.0)]);
-        let got = show(with_keys(first(Ai), &[4], Some(0.3), false));
-        assert_eq!(got, [(Ai, None, None, 1.3), keys(4, 1.0)]);
-        assert_eq!(with_keys(first(Rule), &[], None, true).len(), 1);
+        use Mode::*;
+        let first = |engine| Options { engine, density: 1.3, careful: true, seed: 9, ..Default::default() };
+        let show = |v: Vec<(Options, f64)>| -> Vec<_> {
+            assert!(v.iter().all(|o| o.0.careful));
+            v.into_iter().map(|(o, x)| (o.engine, o.mode, x, o.slider, o.density, o.seed)).collect()
+        };
+        let sets = || vec![(Mania(4), vec![3.0, 2.0]), (Std, vec![5.0, 5.0]), (Taiko, vec![1.5])];
+        let got = show(plan(&first(Style), sets(), Some(0.3), |_| true));
+        let want = [
+            (Style, Std, 5.0, None, 1.3, 9),
+            (Style, Std, 5.0, None, 1.3, 110),
+            (Rule, Taiko, 1.5, None, 1.3, 9),
+            (Rule, Mania(4), 2.0, Some(0.3), 1.3, 9),
+            (Rule, Mania(4), 3.0, Some(0.3), 1.3, 9),
+        ];
+        assert_eq!(got, want);
+        // AIは、入っている遊び方だけ。osu! の分は、ないことを伝えられるようにそのままにする
+        let got = show(plan(&first(Ai), sets(), None, |r| r == Ruleset::Mania));
+        let got: Vec<_> = got.iter().map(|g| (g.0, g.1, g.4)).collect();
+        let (std, mania) = ((Ai, Std, 1.3), (Ai, Mania(4), 1.3));
+        assert_eq!(got, [std, std, (Rule, Taiko, 1.0), mania, mania]);
     }
 
     /// モデルと GPU がある PC でだけ動く。

@@ -37,9 +37,23 @@ const MANIA_PROBES: Probes = [
     (1500, [-0.61, -1.59, -0.30, -1.71, 1.49, 1.23, -0.97, -0.37, -2.53, -0.17]),
 ];
 
+const TAIKO_PROBES: Probes = [
+    (100, [-1.70, 2.18, -0.33, -1.49, 2.91, -1.31, 1.96, 0.18, -4.39, 0.72]),
+    (900, [2.02, -0.79, -0.19, 0.04, 0.66, 1.48, 0.95, -0.19, 0.35, 0.27]),
+    (1500, [0.91, 2.75, -0.51, -3.12, 3.09, -0.06, 1.94, -0.26, -0.38, 0.41]),
+];
+
+const CATCH_PROBES: Probes = [
+    (100, [1.30, 0.65, -3.01, 0.71, -0.36, 1.08, 2.65, 1.94, 3.08, -1.41]),
+    (900, [0.61, 2.46, 1.96, 2.14, 0.11, -0.25, 4.94, 4.30, 2.86, 0.53]),
+    (1500, [0.23, 1.44, -0.57, 4.68, 1.94, -1.16, -0.02, 5.88, 4.29, 0.53]),
+];
+
 fn probes(rules: Ruleset) -> &'static Probes {
     match rules {
         Ruleset::Std => &STD_PROBES,
+        Ruleset::Taiko => &TAIKO_PROBES,
+        Ruleset::Catch => &CATCH_PROBES,
         Ruleset::Mania => &MANIA_PROBES,
     }
 }
@@ -423,7 +437,7 @@ mod tests {
     /// モデルを入れてある PC でだけ動く。GPU があればそちらも確かめる。EXPECT を作り直すときは表示された値を写す。
     #[test]
     fn gives_the_expected_answer() {
-        for rules in [Ruleset::Std, Ruleset::Mania] {
+        for rules in Ruleset::ALL {
             if super::super::setup::ready(rules) {
                 answers(rules);
             }

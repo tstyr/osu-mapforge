@@ -13,12 +13,12 @@ use sha2::{Digest, Sha256};
 
 use crate::analysis::Tempo;
 use crate::generate::{Hints, Made, Options};
-use crate::osufile::safe_name;
+use crate::osufile::{Mode, safe_name};
 use crate::paths;
 use crate::project::Project;
 
-/// 2: osu!mania の譜面がある。前の版では読めないので、そのときだけ上げる
-const VERSION: u32 = 2;
+/// 3: osu! 以外の譜面がある。前の版では読めないので、そのときだけ上げる
+const VERSION: u32 = 3;
 /// 譜面を作らなかった曲は、新しいものだけ残す
 const KEEP_EMPTY: usize = 5;
 const INDEX: &str = "song.json";
@@ -115,7 +115,7 @@ pub fn create(id: &str, name: &str, audio: &[u8]) -> Result<Project> {
 pub fn save(id: &str, p: &Project, maps: &[Entry]) -> Result<()> {
     let s = &p.song;
     let all = Saved {
-        version: if maps.iter().any(|m| m.opt.keys.is_some()) { VERSION } else { 1 },
+        version: if maps.iter().any(|m| m.opt.mode != Mode::Std) { VERSION } else { 1 },
         title: s.title.clone(),
         artist: s.artist.clone(),
         title_ascii: s.title_ascii.clone(),
@@ -146,16 +146,28 @@ pub fn set_background(id: &str, p: &Project) -> Result<()> {
     Ok(())
 }
 
+/// v0.4.0 までは、遊び方を mania の鍵数だけで表していた。今の書き方に直す。
+fn name_modes(saved: &mut Value) {
+    let maps = saved.get_mut("maps").and_then(Value::as_array_mut).into_iter().flatten();
+    for opt in maps.filter_map(|m| m.get_mut("opt")?.as_object_mut()) {
+        if let Some(k) = opt.get("keys").and_then(Value::as_u64) {
+            opt.insert("mode".into(), format!("{k}k").into());
+        }
+    }
+}
+
 pub fn load(id: &str) -> Result<(Project, Vec<Entry>)> {
     let d = dir(id)?;
     let raw = fs::read(d.join(INDEX))?;
     // 新しい版の中身は読めないかもしれないので、版だけを先に見る
-    let version = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v["version"].as_u64());
+    let mut old = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+    let version = old["version"].as_u64();
     ensure!(
         version.is_none_or(|v| v <= VERSION as u64),
         "この曲は新しい版の mapforge で作ったものです。mapforge を更新してください"
     );
-    let s: Saved<Vec<Entry>> = serde_json::from_slice(&raw)
+    name_modes(&mut old);
+    let s: Saved<Vec<Entry>> = serde_json::from_value(old)
         .context("前に保存した内容を読めませんでした。「前の続き」の × で消すと、作り直せます")?;
     let mut maps = s.maps;
     for m in &mut maps {
@@ -272,5 +284,15 @@ mod tests {
         assert!(new.made.beatmap == old.made.beatmap);
         assert_eq!((new.made.stars, new.made.ask), (old.made.stars, old.made.ask));
         assert_eq!((new.opt.seed, new.opt.engine, &*new.style), (old.opt.seed, Engine::Ai, "default"));
+    }
+
+    #[test]
+    fn old_mania_maps_keep_their_keys() {
+        let opt = |keys| json!({ "opt": { "engine": "Rule", "seed": 5, "keys": keys } });
+        let mut v = json!({ "maps": [opt(Some(7)), opt(None), 3] });
+        name_modes(&mut v);
+        let mode = |i: usize| serde_json::from_value::<Options>(v["maps"][i]["opt"].clone()).unwrap().mode;
+        assert_eq!((mode(0), mode(1)), (Mode::Mania(7), Mode::Std));
+        name_modes(&mut Value::Null); // 壊れた保存
     }
 }

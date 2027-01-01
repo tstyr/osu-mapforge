@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use crate::ai::{self, Device, Ruleset};
 use crate::check;
 use crate::generate::{Engine, Hints, Options};
-use crate::osufile::{KEYS, Kind, curve_path, safe_name};
+use crate::osufile::{Kind, Mode, curve_path, safe_name};
 use crate::paths;
-use crate::project::{self, Maker, Project, with_keys};
+use crate::project::{self, Maker, Project, plan};
 use crate::roman::romanize;
 use crate::store::{self, Entry};
 use crate::style::{self, Style};
@@ -34,7 +34,7 @@ const MAX_UPLOAD: usize = 300 << 20;
 /// 手本づくりで一度に読む譜面の上限
 pub const MAX_LEARN: usize = 600;
 /// 1曲に入れられる譜面の数
-const MAX_MAPS: usize = 15;
+const MAX_MAPS: usize = 60;
 /// 開いたままにしておく曲の数。閉じても、手元に残したものから開き直せる
 const KEEP: usize = 6;
 /// これだけ使われなければ、AIモデルを片付けて GPU を空ける
@@ -255,8 +255,7 @@ async fn status(State(app): Shared) -> Json<Value> {
         Device::Cpu => None,
     };
     Json(json!({
-        "ai": ai::setup::ready(Ruleset::Std),
-        "ai_mania": ai::setup::ready(Ruleset::Mania),
+        "ai": Ruleset::ALL.map(|r| (r.name(), ai::setup::ready(r))).into_iter().collect::<HashMap<_, _>>(),
         "gpu": gpu.map(|g| &g.name),
         "styles": style_names(),
         "video": video::ready(),
@@ -273,12 +272,17 @@ async fn stop(State(app): Shared) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct AiForm {
-    mania: bool,
+    /// どの遊び方のAIを入れるか
+    rules: Vec<Ruleset>,
 }
 
 async fn ai_setup(State(app): Shared, Json(q): Json<AiForm>) -> Reply {
-    let rules = if q.mania { Ruleset::Mania } else { Ruleset::Std };
-    app.start(move |maker, tell| ai::setup::setup(rules, &maker.stop, tell).map(|_| json!({})))
+    app.start(move |maker, tell| {
+        for r in q.rules {
+            ai::setup::setup(r, &maker.stop, &|t| tell(&format!("{}: {t}", r.name())))?;
+        }
+        Ok(json!({}))
+    })
 }
 
 async fn job(State(app): Shared, Url(id): Url<String>) -> Reply {
@@ -442,7 +446,7 @@ fn map_json(e: &Entry) -> Result<Value> {
     Ok(json!({
         "id": e.id, "how": match e.opt.engine { Engine::Rule => "ルール", Engine::Style => "手本", Engine::Ai => "AI" },
         "name": b.version, "stars": round(m.stars, 2), "target": m.target, "pp": check::max_pp(b)?.round(),
-        "ar": b.ar, "od": b.od, "cs": b.cs, "keys": b.keys(), "issues": m.issues, "borrowed": round(m.borrowed, 2),
+        "ar": b.ar, "od": b.od, "cs": b.cs, "mode": e.opt.mode, "keys": b.keys(), "issues": m.issues, "borrowed": round(m.borrowed, 2),
         "objects": b.objects.iter().map(object).collect::<Vec<_>>(),
     }))
 }
@@ -488,18 +492,20 @@ async fn tempo(State(app): Shared, Url(id): Url<String>, Json(q): Json<TempoForm
 }
 
 #[derive(Deserialize)]
+struct SetForm {
+    mode: Mode,
+    stars: Vec<f64>,
+}
+
+#[derive(Deserialize)]
 struct MakeForm {
     engine: String,
-    stars: Vec<f64>,
+    sets: Vec<SetForm>,
     #[serde(default)]
     style: String,
     density: Option<f64>,
-    /// osu!mania の鍵数と、長押しの割合
-    keys: Option<u8>,
+    /// osu!mania の長押しの割合
     holds: Option<f64>,
-    /// osu! の譜面に続けて作る、osu!mania の鍵数
-    #[serde(default)]
-    also: Vec<u8>,
     #[serde(default)]
     careful: bool,
     /// いまある譜面を、新しいものと入れ替える
@@ -585,31 +591,12 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
         "ai" => Engine::Ai,
         _ => Engine::Style,
     };
-    let mut stars = q.stars;
-    stars.iter().try_for_each(|x| within(*x, 1.0, 9.0, "★").map(|_| ()))?;
-    if stars.is_empty() {
-        return Err(anyhow!("難易度を1つ以上選んでください").into());
+    let all = || q.sets.iter().flat_map(|s| &s.stars);
+    all().try_for_each(|x| within(*x, 1.0, 9.0, "★").map(|_| ()))?;
+    let total = all().count();
+    if total == 0 {
+        return Err(anyhow!("難易度を1つ以上入れてください").into());
     }
-    stars.sort_by(f64::total_cmp);
-    let density = within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?;
-    if q.keys.iter().chain(&q.also).any(|k| !KEYS.contains(k)) {
-        return Err(anyhow!("鍵数は {}〜{} で選んでください", KEYS.start(), KEYS.end()).into());
-    }
-    if q.keys.is_some() && !q.also.is_empty() {
-        return Err(anyhow!("一緒に作る鍵数は、osu! の譜面を作るときだけ選べます").into());
-    }
-    let holds = q.holds.map(|h| within(h, 0.0, 1.0, "長押しの量")).transpose()?;
-    let first = Options {
-        engine,
-        seed: fastrand::u64(..1 << 40),
-        density,
-        slider: holds.filter(|_| q.keys.is_some()),
-        keys: q.keys,
-        careful: q.careful,
-        ..Default::default()
-    };
-    let sets = with_keys(first, &q.also, holds, ai::setup::ready(Ruleset::Mania));
-    let total = stars.len() * sets.len();
     let room = MAX_MAPS - if q.replace { 0 } else { s.maps.lock().unwrap().len().min(MAX_MAPS) };
     if total > room {
         return Err(anyhow!(
@@ -617,49 +604,56 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
         )
         .into());
     }
+    let holds = q.holds.map(|h| within(h, 0.0, 1.0, "長押しの量")).transpose()?;
+    let first = Options {
+        engine,
+        seed: fastrand::u64(..1 << 40),
+        density: within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?,
+        careful: q.careful,
+        ..Default::default()
+    };
+    let sets = q.sets.into_iter().map(|s| (s.mode, s.stars)).collect();
+    let todo = plan(&first, sets, holds, ai::setup::ready);
     app.start(move |maker, tell| {
         // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
         let p = s.project.read().unwrap().clone();
         let (mut added, mut trouble, mut unsaved) = (vec![], vec![], None);
-        'all: for (n, opt) in sets.iter().enumerate() {
+        let mut failed = None; // 1つ作れなかった遊び方は、残りも飛ばす
+        for (i, (opt, x)) in todo.into_iter().enumerate() {
+            if failed == Some(opt.mode) {
+                continue;
+            }
             let learned = opt.engine == Engine::Style;
             let style = if learned { q.style.clone() } else { String::new() };
-            let opt = Options { style: if learned { load_style(&style)? } else { None }, ..opt.clone() };
-            let game = opt.keys.map(|k| format!("{k}K ")).unwrap_or_default();
-            for (i, x) in stars.iter().enumerate() {
-                let head = format!("{game}★{x} を作っています（{}/{total}）", n * stars.len() + i + 1);
-                tell(&head);
-                let made = match maker.make(&p, *x, &opt, &|t| tell(&format!("{head} {t}"))) {
-                    Ok(m) => m,
-                    // 途中で終わったときは、できた分を残す
-                    Err(_) if maker.stop.load(Relaxed) && !added.is_empty() => break 'all,
-                    Err(e) if !added.is_empty() => {
-                        trouble.push(format!("{game}★{x} は作れませんでした: {e:#}"));
-                        break; // 鍵数が違えば、作れるかもしれない
-                    }
-                    Err(e) => return Err(e),
-                };
-                let mut maps = s.maps.lock().unwrap();
-                if added.is_empty() {
-                    // 拍が違う譜面は1つのセットに混ぜられない
-                    maps.retain(|m| !q.replace && p.fits(&m.made.beatmap));
+            let opt = Options { style: if learned { load_style(&style)? } else { None }, ..opt };
+            let what = format!("{} ★{x}", opt.mode.label());
+            let head = format!("{what} を作っています（{}/{total}）", i + 1);
+            tell(&head);
+            let made = match maker.make(&p, x, &opt, &|t| tell(&format!("{head} {t}"))) {
+                Ok(m) => m,
+                // 途中で終わったときは、できた分を残す
+                Err(_) if maker.stop.load(Relaxed) && !added.is_empty() => break,
+                Err(e) if !added.is_empty() => {
+                    trouble.push(format!("{what} は作れませんでした: {e:#}"));
+                    failed = Some(opt.mode);
+                    continue;
                 }
-                let mut id = fastrand::u32(..);
-                while maps.iter().any(|m| m.id == id) {
-                    id = fastrand::u32(..);
-                }
-                added.push(id);
-                maps.push(Entry {
-                    id,
-                    made,
-                    opt: Options { style: None, ..opt.clone() },
-                    style: style.clone(),
-                });
-                let key = |m: &Entry| m.opt.keys.unwrap_or(0);
-                maps.sort_by(|a, b| key(a).cmp(&key(b)).then(a.made.stars.total_cmp(&b.made.stars)));
-                // 何分もかけたものを失わないよう、1つできるたびに残す
-                unsaved = s.save(&maps).err().map(|e| format!("{e:#}"));
+                Err(e) => return Err(e),
+            };
+            let mut maps = s.maps.lock().unwrap();
+            if added.is_empty() {
+                // 拍が違う譜面は1つのセットに混ぜられない
+                maps.retain(|m| !q.replace && p.fits(&m.made.beatmap));
             }
+            let mut id = fastrand::u32(..);
+            while maps.iter().any(|m| m.id == id) {
+                id = fastrand::u32(..);
+            }
+            added.push(id);
+            maps.push(Entry { id, made, opt: Options { style: None, ..opt }, style });
+            maps.sort_by(|a, b| a.opt.mode.cmp(&b.opt.mode).then(a.made.stars.total_cmp(&b.made.stars)));
+            // 何分もかけたものを失わないよう、1つできるたびに残す
+            unsaved = s.save(&maps).err().map(|e| format!("{e:#}"));
         }
         trouble.extend(unsaved);
         let trouble = (!trouble.is_empty()).then(|| trouble.join("\n"));
@@ -724,7 +718,7 @@ async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> R
         let (name, version, osz) = {
             let maps = s.maps.lock().unwrap();
             let m = maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?;
-            ensure!(m.opt.keys.is_none(), video::STD_ONLY);
+            ensure!(m.opt.mode == Mode::Std, video::STD_ONLY);
             let (name, osz) = s.project.read().unwrap().package([&m.made])?;
             (name, m.made.beatmap.version.clone(), osz)
         };

@@ -33,6 +33,17 @@ const MANIA_WEIGHTS: Remote = Remote {
     size: 865_900_700,
     sha256: "3d5d1c2a01ad462bcc99bafaaf44174bc47be099724574b17cd68016be5a863f",
 };
+const TAIKO_WEIGHTS: Remote = Remote {
+    url: "https://huggingface.co/OliBomby/Mapperatorinator-v32/resolve/74f22583400d259bf424819e11027c17933efe54/gamemode=1/model.safetensors",
+    size: 865_900_700,
+    sha256: "b7f9cfb711fe226327781c71c93f1df6ec071c39f98052bb69a4c644530aeceb",
+};
+/// catch 専用のものは配られていない。本家と同じく、全部の遊び方で学習したものを使う
+const CATCH_WEIGHTS: Remote = Remote {
+    url: "https://huggingface.co/OliBomby/Mapperatorinator-v32/resolve/74f22583400d259bf424819e11027c17933efe54/model.safetensors",
+    size: 865_900_700,
+    sha256: "a79fd39a72f2ae814b397f8b4c991fac0b5faa9fbaca3f8f0df91289b23b9707",
+};
 const FROM_WHEEL: [(&str, &str); 4] = [
     ("onnxruntime/capi/onnxruntime.dll", "onnxruntime.dll"),
     ("onnxruntime/capi/DirectML.dll", "DirectML.dll"),
@@ -45,25 +56,59 @@ struct Parts {
     graphs: [(&'static str, &'static [u8]); 2],
     /// 重みの詰め直し方
     recipe: &'static str,
+    /// できあがりの sha256 が recipe に書いてあるものと違うとき、その値
+    sums: &'static [(&'static str, &'static str)],
 }
 const ENCODER: &[u8] = include_bytes!("../../assets/ai/encoder.onnx");
 static STD: Parts = Parts {
     weights: STD_WEIGHTS,
     graphs: [("encoder.onnx", ENCODER), ("decoder.onnx", include_bytes!("../../assets/ai/decoder.onnx"))],
     recipe: include_str!("../../assets/ai/weights.json"),
+    sums: &[],
 };
-static MANIA: Parts = Parts {
+// osu! 以外のモデルは、重みの値だけが違う
+const FULL: Parts = Parts {
     weights: MANIA_WEIGHTS,
     graphs: [
         ("encoder.onnx", ENCODER),
         ("decoder.onnx", include_bytes!("../../assets/ai/mania/decoder.onnx")),
     ],
     recipe: include_str!("../../assets/ai/mania/weights.json"),
+    sums: &[],
 };
+static MANIA: Parts = FULL;
+static TAIKO: Parts = Parts {
+    weights: TAIKO_WEIGHTS,
+    sums: &[
+        ("encoder.bin", "e8680cfb4a04de060ccea3818bb251fc97eb79b0b3d236d956c940ee3d9ff1a0"),
+        ("decoder.bin", "e17ce21844bae2639044657e76555cba03df9563ce6dc9a8a05e73f37b1f2719"),
+    ],
+    ..FULL
+};
+static CATCH: Parts = Parts {
+    weights: CATCH_WEIGHTS,
+    sums: &[
+        ("encoder.bin", "8c738c5cb12f65a89cd4a4f7f7bddb828da248817cf7754f84ea148ceb338d5e"),
+        ("decoder.bin", "73d71c135d05758a296293ffb0ebc61f1becfa3d80ddb9e00b471b3a69ae56df"),
+    ],
+    ..FULL
+};
+
+impl Parts {
+    fn targets(&self) -> Result<HashMap<String, Target>> {
+        let mut all: HashMap<String, Target> = serde_json::from_str(self.recipe)?;
+        for (name, sum) in self.sums {
+            all.get_mut(*name).context("recipe にない名前")?.sha256 = sum.to_string();
+        }
+        Ok(all)
+    }
+}
 
 fn parts(rules: Ruleset) -> &'static Parts {
     match rules {
         Ruleset::Std => &STD,
+        Ruleset::Taiko => &TAIKO,
+        Ruleset::Catch => &CATCH,
         Ruleset::Mania => &MANIA,
     }
 }
@@ -105,7 +150,7 @@ pub fn dir() -> PathBuf {
 pub fn model_dir(rules: Ruleset) -> PathBuf {
     match rules {
         Ruleset::Std => dir(),
-        Ruleset::Mania => dir().join("mania"),
+        _ => dir().join(rules.name()),
     }
 }
 
@@ -114,14 +159,15 @@ fn stamp(rules: Ruleset) -> String {
     let mut h = Sha256::new();
     parts(rules).graphs.iter().for_each(|g| h.update(g.1));
     h.update(parts(rules).recipe);
+    parts(rules).sums.iter().for_each(|s| h.update(s.1));
     h.update(WHEEL.sha256);
     hex(&h.finalize())
 }
 
 pub fn ready(rules: Ruleset) -> bool {
     use std::sync::LazyLock;
-    static STAMPS: LazyLock<[String; 2]> = LazyLock::new(|| [Ruleset::Std, Ruleset::Mania].map(stamp));
-    let want = &STAMPS[(rules == Ruleset::Mania) as usize];
+    static STAMPS: LazyLock<[String; 4]> = LazyLock::new(|| Ruleset::ALL.map(stamp));
+    let want = &STAMPS[rules as usize];
     fs::read_to_string(model_dir(rules).join("ready")).is_ok_and(|s| s == *want)
 }
 
@@ -168,7 +214,7 @@ pub fn setup(rules: Ruleset, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()
     for (name, bytes) in parts.graphs {
         fs::write(dir.join(name), bytes)?;
     }
-    let targets: HashMap<String, Target> = serde_json::from_str(parts.recipe)?;
+    let targets = parts.targets()?;
     let good = |name: &str, t: &Target| hash(&dir.join(name)).is_ok_and(|h| h == t.sha256);
     let missing: Vec<_> = targets.iter().filter(|(n, t)| !good(n, t)).collect();
     if !missing.is_empty() {
@@ -447,9 +493,10 @@ mod tests {
         let Some(raw) = std::env::var_os("MAPFORGE_WEIGHTS") else {
             return;
         };
-        let rules = if raw.to_string_lossy().contains("gamemode=3") { Ruleset::Mania } else { Ruleset::Std };
-        let targets: HashMap<String, Target> = serde_json::from_str(parts(rules).recipe).unwrap();
-        for (name, t) in &targets {
+        // 何の重みかは中身で見分ける
+        let sum = hash(Path::new(&raw)).unwrap();
+        let rules = Ruleset::ALL.into_iter().find(|r| parts(*r).weights.sha256 == sum).unwrap();
+        for (name, t) in &parts(rules).targets().unwrap() {
             let to = std::env::temp_dir().join(format!("mapforge-{}-{name}", std::process::id()));
             convert(Path::new(&raw), &to, t).unwrap();
             assert_eq!(hash(&to).unwrap(), t.sha256, "{name}");

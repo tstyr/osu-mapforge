@@ -46,10 +46,104 @@ pub enum Kind {
     Hold,
 }
 
-/// osu!mania の Mode の値
-pub const MANIA: i32 = 3;
 /// 作れる鍵数
 pub const KEYS: std::ops::RangeInclusive<u8> = 4..=10;
+
+/// 遊び方。画面、コマンド、保存のどれでも、`Display` の名前 (osu, taiko, catch, 4k など) で表す。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Mode {
+    #[default]
+    Std,
+    Taiko,
+    Catch,
+    /// 鍵数ごとに別のものとして扱う
+    Mania(u8),
+}
+
+impl Mode {
+    /// .osu の Mode の値
+    pub fn id(self) -> i32 {
+        match self {
+            Self::Std => 0,
+            Self::Taiko => 1,
+            Self::Catch => 2,
+            Self::Mania(_) => 3,
+        }
+    }
+
+    pub fn keys(self) -> Option<u8> {
+        if let Self::Mania(k) = self { Some(k) } else { None }
+    }
+
+    /// 文章の中での呼び名
+    pub fn label(self) -> String {
+        match self {
+            Self::Std => "osu!".into(),
+            Self::Mania(k) => format!("{k}K"),
+            _ => self.to_string(),
+        }
+    }
+
+    /// ★に合った難易度名。呼び方は遊び方ごとの慣例に合わせる
+    pub fn level(self, stars: f64) -> String {
+        let names = match self {
+            Self::Std | Self::Mania(_) => ["Easy", "Normal", "Hard", "Insane", "Extra", "Expert+"],
+            Self::Taiko => ["Kantan", "Futsuu", "Muzukashii", "Oni", "Inner Oni", "Hell Oni"],
+            Self::Catch => ["Cup", "Salad", "Platter", "Rain", "Overdose", "Deluge"],
+        };
+        let name = names[[2.0, 2.7, 4.0, 5.3, 6.5].iter().filter(|l| stars >= **l).count()];
+        match self {
+            Self::Mania(k) => format!("{k}K {name}"),
+            _ => name.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Std => f.write_str("osu"),
+            Self::Taiko => f.write_str("taiko"),
+            Self::Catch => f.write_str("catch"),
+            Self::Mania(k) => write!(f, "{k}k"),
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        Ok(match s.as_str() {
+            "osu" | "osu!" | "std" | "standard" => Self::Std,
+            "taiko" => Self::Taiko,
+            "catch" | "ctb" => Self::Catch,
+            _ => {
+                let keys = s.strip_suffix('k').and_then(|k| k.parse().ok()).filter(|k| KEYS.contains(k));
+                let (lo, hi) = (KEYS.start(), KEYS.end());
+                Self::Mania(keys.ok_or(format!(
+                    "遊び方「{s}」は選べません。osu、taiko、catch、{lo}k〜{hi}k のどれかにしてください"
+                ))?)
+            }
+        })
+    }
+}
+
+impl TryFrom<String> for Mode {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<Mode> for String {
+    fn from(m: Mode) -> Self {
+        m.to_string()
+    }
+}
 
 /// 鍵 (左から 0..) の中央の x
 pub fn column_x(column: i32, keys: i32) -> i32 {
@@ -175,9 +269,18 @@ impl Beatmap {
         (pick(&self.title_ascii, &self.title), pick(&self.artist_ascii, &self.artist))
     }
 
+    pub fn game(&self) -> Mode {
+        match self.mode {
+            1 => Mode::Taiko,
+            2 => Mode::Catch,
+            3 => Mode::Mania(self.cs as u8),
+            _ => Mode::Std,
+        }
+    }
+
     /// osu!mania なら鍵数
     pub fn keys(&self) -> Option<i32> {
-        (self.mode == MANIA).then_some(self.cs as i32)
+        self.game().keys().map(i32::from)
     }
 
     pub fn has_red(&self) -> bool {
@@ -714,6 +817,28 @@ mod tests {
     }
 
     #[test]
+    fn modes_have_names() {
+        for m in [Mode::Std, Mode::Taiko, Mode::Catch, Mode::Mania(4), Mode::Mania(10)] {
+            assert_eq!(m.to_string().parse(), Ok(m));
+            let json = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<Mode>(&json).unwrap(), m);
+            let cs = m.keys().map_or(4.0, f64::from);
+            assert_eq!(Beatmap { mode: m.id(), cs, ..Default::default() }.game(), m);
+        }
+        assert_eq!("CTB".parse(), Ok(Mode::Catch));
+        for bad in ["3k", "11k", "k", "mania", ""] {
+            assert!(bad.parse::<Mode>().is_err(), "{bad}");
+        }
+        let names =
+            [(Mode::Std, 1.9, "Easy"), (Mode::Std, 2.0, "Normal"), (Mode::Mania(7), 9.0, "7K Expert+")];
+        for (m, stars, name) in
+            names.into_iter().chain([(Mode::Taiko, 5.0, "Oni"), (Mode::Catch, 3.0, "Platter")])
+        {
+            assert_eq!(m.level(stars), name);
+        }
+    }
+
+    #[test]
     fn round_trip() {
         let m = sample();
         let back = parse(&m.dumps());
@@ -735,7 +860,7 @@ mod tests {
             ..note(500, 6)
         };
         let m = Beatmap {
-            mode: MANIA,
+            mode: 3,
             cs: 7.0,
             timing: vec![TimingPoint::red(0.0, 400.0, 4)],
             objects: vec![note(100, 0), hold],

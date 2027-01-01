@@ -5,9 +5,7 @@ use anyhow::{Result, bail};
 
 use crate::analysis::{FPS, Features};
 use crate::check;
-use crate::generate::{
-    Made, Options, Song, active_ticks, level_name, set_breaks, timing_shell, trim_sliders,
-};
+use crate::generate::{Made, Options, Song, active_ticks, set_breaks, timing_shell, trim_sliders};
 use crate::math::*;
 use crate::osufile::{Beatmap, CLAP, FINISH, HitObject, Kind, TimingPoint, column_x};
 use crate::rhythm::{self, Grid, HEAD, TAIL, is_hit};
@@ -16,10 +14,6 @@ use crate::rhythm::{self, Grid, HEAD, TAIL, is_hit};
 const RELEASE: f64 = 0.06;
 /// 長押しの割合の標準
 const HOLDS: f64 = 0.15;
-
-pub fn name(keys: i32, stars: f64) -> String {
-    format!("{keys}K {}", level_name(stars))
-}
 
 /// 1秒あたりのノーツ数の出発点。★に合わせて後で直す。
 fn first_density(stars: f64, keys: i32) -> f64 {
@@ -71,7 +65,7 @@ pub fn make_map(song: &Song, keys: u8, stars: f64, opt: &Options, log: &dyn Fn(&
         let off = (got - stars).abs();
         let count = bm.objects.len();
         if best.as_ref().is_none_or(|b| off < (b.stars - stars).abs()) {
-            bm.version = name(keys, stars);
+            bm.version = opt.mode.level(stars);
             best = Some(Made {
                 beatmap: bm,
                 stars: got,
@@ -384,13 +378,14 @@ mod tests {
     use super::*;
     use crate::analysis::{click_song, extract};
     use crate::generate::{Engine, Hints};
+    use crate::osufile::Mode;
 
     #[test]
     fn makes_clean_maps() {
         let s = Song::from_features(extract(&click_song(150.0, 0.2, 60.0)), Hints::default()).unwrap();
         for keys in [4, 7] {
             for stars in [1.5, 3.0, 4.5] {
-                let opt = Options { engine: Engine::Rule, keys: Some(keys), ..Default::default() };
+                let opt = Options { engine: Engine::Rule, mode: Mode::Mania(keys), ..Default::default() };
                 let m = make_map(&s, keys, stars, &opt, &|_| {}).unwrap();
                 assert!(m.issues.is_empty(), "{keys}K {stars}: {:?}", m.issues);
                 assert!((m.stars - stars).abs() < 0.3, "{keys}K {stars}: {}", m.stars);
@@ -411,7 +406,7 @@ mod tests {
     #[test]
     fn eases_by_thinning_chords() {
         let s = Song::from_features(extract(&click_song(150.0, 0.2, 60.0)), Hints::default()).unwrap();
-        let opt = Options { engine: Engine::Rule, keys: Some(7), ..Default::default() };
+        let opt = Options { engine: Engine::Rule, mode: Mode::Mania(7), ..Default::default() };
         let m = make_map(&s, 7, 4.5, &opt, &|_| {}).unwrap();
         let (b, got) = ease(&m.beatmap, 4.1, &s.features).unwrap().unwrap();
         assert!((got - 4.1).abs() < 0.1, "{got}");

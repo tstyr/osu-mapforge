@@ -3,6 +3,10 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
+use crate::osufile::Mode;
+
 pub const SOS: i64 = 1;
 pub const EOS: i64 = 2;
 pub const TIMING_SOS: i64 = 3;
@@ -12,23 +16,43 @@ pub const MAP_EOS: i64 = 6;
 /// 時刻。1つ 10ms
 pub const TIME: Range<i64> = 9..1647;
 
-/// どの遊び方の譜面を作るモデルか。重みも単語の番号も別になっている。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// どの遊び方の譜面を作るモデルか。重みが別になっている。単語の番号は Std だけが違う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Ruleset {
+    #[serde(rename = "osu")]
     Std,
+    Taiko,
+    Catch,
     Mania,
 }
 
 impl Ruleset {
-    /// keys は `Options::keys`
-    pub fn of(keys: Option<u8>) -> Self {
-        if keys.is_some() { Self::Mania } else { Self::Std }
+    pub const ALL: [Self; 4] = [Self::Std, Self::Taiko, Self::Catch, Self::Mania];
+
+    pub fn of(mode: Mode) -> Self {
+        match mode {
+            Mode::Std => Self::Std,
+            Mode::Taiko => Self::Taiko,
+            Mode::Catch => Self::Catch,
+            Mode::Mania(_) => Self::Mania,
+        }
+    }
+
+    /// コマンドと画面での名前
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Std => "osu",
+            Self::Taiko => "taiko",
+            Self::Catch => "catch",
+            Self::Mania => "mania",
+        }
     }
 
     pub fn vocab(self) -> &'static Vocab {
         match self {
             Self::Std => &STD,
-            Self::Mania => &MANIA,
+            _ => &FULL,
         }
     }
 }
@@ -50,9 +74,10 @@ const HITSOUNDED: i64 = 7728;
 const SONG_LENGTH: i64 = 7730;
 const SONG_POSITION: i64 = 7791;
 const DESCRIPTOR_UNKNOWN: i64 = 8040;
-/// standard だけにある
-const GLOBAL_SV: i64 = 8055;
-/// ここから mania だけにある。鍵数は 1 から、割合は「なし」を表す -1 から始まる
+/// スライダーの速さ。Std のモデルでだけ位置が違う
+const GLOBAL_SV: i64 = 8087;
+const STD_GLOBAL_SV: i64 = 8055;
+/// ここから Std のモデルにはない。鍵数は 1 から、割合は「なし」を表す -1 から始まる
 const KEYS: i64 = 8041;
 const HOLDS: i64 = 8059;
 const HOLDS_UNKNOWN: i64 = HOLDS + 13;
@@ -87,6 +112,11 @@ pub enum Kind {
     HoldEnd,
     /// 長押しがまだ続いている印
     HoldSustain,
+    /// taiko の連打と、でんでん（風船）
+    Drumroll,
+    DrumrollEnd,
+    Denden,
+    DendenEnd,
     /// 譜面には出ないもの（長く続いている印や、ほかの遊び方の単語）
     Unused,
 }
@@ -121,7 +151,8 @@ static STD: Vocab = Vocab {
     ],
 };
 
-static MANIA: Vocab = Vocab {
+/// osu! 以外のモデルの単語。どの遊び方のものも入っている
+static FULL: Vocab = Vocab {
     size: 4097,
     starts: &[
         (9, Time),
@@ -151,7 +182,11 @@ static MANIA: Vocab = Vocab {
         (4088, HoldEnd),
         (4089, Unused),
         (4090, HoldSustain),
-        (4091, Unused),
+        (4091, Drumroll),
+        (4092, DrumrollEnd),
+        (4093, Denden),
+        (4094, DendenEnd),
+        (4095, Unused), // 連打と風船がまだ続いている印
     ],
 };
 
@@ -220,6 +255,10 @@ impl Event {
                 | TimingPoint
                 | Hold
                 | HoldEnd
+                | Drumroll
+                | DrumrollEnd
+                | Denden
+                | DendenEnd
         )
     }
 
@@ -310,6 +349,11 @@ pub enum Game {
         slider_multiplier: f64,
         cs: f64,
     },
+    Taiko,
+    Catch {
+        slider_multiplier: f64,
+        cs: f64,
+    },
     /// holds は長押しの割合。None ならAIに任せる
     Mania {
         keys: u8,
@@ -330,15 +374,18 @@ pub struct Order {
 
 impl Order {
     pub fn vocab(&self) -> &'static Vocab {
-        match self.game {
-            Game::Std { .. } => &STD,
-            Game::Mania { .. } => &MANIA,
-        }
+        if matches!(self.game, Game::Std { .. }) { &STD } else { &FULL }
     }
 
     fn tokens(&self) -> Vec<i64> {
         let mut v = vec![
-            GAMEMODE + if matches!(self.game, Game::Std { .. }) { 0 } else { 3 },
+            GAMEMODE
+                + match self.game {
+                    Game::Std { .. } => 0,
+                    Game::Taiko => 1,
+                    Game::Catch { .. } => 2,
+                    Game::Mania { .. } => 3,
+                },
             DIFFICULTY + (self.stars * 2.0).clamp(0.0, 23.0) as i64,
             MAPPER_UNKNOWN,
             YEAR + self.year - 2007,
@@ -346,10 +393,13 @@ impl Order {
             SONG_LENGTH + (self.song_length / 10_000.0).clamp(0.0, 60.0) as i64,
         ];
         match self.game {
-            Game::Std { slider_multiplier, cs } => v.extend([
-                GLOBAL_SV + (slider_multiplier.clamp(0.4, 3.6) * 100.0).round_ties_even() as i64 - 40,
+            Game::Std { slider_multiplier, cs } | Game::Catch { slider_multiplier, cs } => v.extend([
+                if matches!(self.game, Game::Std { .. }) { STD_GLOBAL_SV } else { GLOBAL_SV }
+                    + (slider_multiplier.clamp(0.4, 3.6) * 100.0).round_ties_even() as i64
+                    - 40,
                 CS + (cs * 2.0).clamp(0.0, 20.0) as i64,
             ]),
+            Game::Taiko => v.push(NO_SPEED_CHANGES),
             Game::Mania { keys, holds } => {
                 let share = |r: f64| match r {
                     _ if r <= 0.0 => 0,
@@ -401,7 +451,7 @@ mod tests {
 
     #[test]
     fn tokens_survive_the_trip() {
-        for v in [&STD, &MANIA] {
+        for v in [&STD, &FULL] {
             for t in 9..v.size as i64 {
                 assert_eq!(v.decode(t, 1637).unwrap().encode(1637), t);
             }

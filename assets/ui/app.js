@@ -1,7 +1,13 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#ff8caa", "#78c8ff", "#ffd76e", "#96ebaa"];
-const LEVELS = [["Easy", 1.7], ["Normal", 2.3], ["Hard", 3.4], ["Insane", 4.7], ["Extra", 5.8]];
+// 足すときに入れる★と、★ごとの色
+const PRESETS = [1.7, 2.3, 3.4, 4.7, 5.8];
+const tint = (x) => x < 2 ? "#96ebaa" : x < 2.7 ? "#78c8ff" : x < 4 ? "#ffd76e" : x < 5.3 ? "#ff8caa" : "#c9a4ff";
+const MODES = [["osu", "osu!"], ["taiko", "taiko"], ["catch", "catch"], ...[4, 5, 6, 7, 8, 9, 10].map((k) => [`${k}k`, `mania ${k}K`])];
+const modeName = (m) => MODES.find((x) => x[0] === m)[1];
+const isMania = (m) => /^\d+k$/.test(m);
+const rulesOf = (m) => isMania(m) ? "mania" : m; // どのAIを使うか
 let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = {}, videoReady = false, making = false;
 
 // ---- 通信 ------------------------------------------------------------------
@@ -43,8 +49,11 @@ function during(text, fn, quick) {
   return tail;
 }
 const checked = (name) => document.querySelector(`[name=${name}]:checked`).value;
-// osu! の譜面に続けて作る、osu!mania の鍵数
-const also = () => checked("game") === "mania" ? [] : [...document.querySelectorAll("[name=also]:checked")].map((c) => +c.value);
+// 作るもの: 遊び方ごとの★の一覧。数は自由
+let sets = [{ mode: "osu", stars: [2.3, 3.4, 4.7] }];
+const total = () => sets.reduce((n, s) => n + s.stars.length, 0);
+// 選んだ遊び方に要るAIのうち、まだ入っていないもの
+const needAi = () => [...new Set(sets.map((s) => rulesOf(s.mode)))].filter((r) => !aiReady[r]);
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
@@ -54,22 +63,23 @@ function sync() {
   $("redo").disabled = busy;
   $("redo").hidden = !(sel && maps.length);
   $("get").hidden = !maps.length || busy;
-  $("video").hidden = !maps.length || busy || !!maps[cur]?.keys; // 動画の道具が osu!mania に対応していない
-  $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? "譜面を作る" : song.stale ? "今の拍で作り直す" : "追加する";
+  $("video").hidden = !maps.length || busy || maps[cur]?.mode !== "osu"; // 動画の道具が対応していない
+  $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? `譜面を${total()}個作る` : song.stale ? `今の拍で${total()}個作り直す` : `${total()}個追加する`; $("make").disabled = $("remake").disabled = !total();
   $("app").dataset.state = song || busy ? "ready" : "empty";
   $("score").hidden = !song;
-  const mania = checked("game") === "mania", eng = checked("engine"), ready = aiReady[mania ? "mania" : "std"], more = also();
-  $("styleHow").hidden = mania; $("keysRow").hidden = !mania; $("alsoRow").hidden = mania; $("holdsRow").hidden = !mania && !more.length;
-  $("ruleNote").textContent = mania ? "音の強さに合わせて、鍵と同時押しを決める。数秒" : "打点と図形だけで作る。素直な配置";
-  $("aiSize").textContent = `最初の1回だけ、${needMania() ? "osu!mania 用に" : ""}約 0.9GB のダウンロードが必要です。`;
-  $("styleRow").hidden = eng !== "style";
-  const byRule = more.length && (eng !== "ai" || !aiReady.mania), names = more.map((k) => `${k}K`).join("と");
-  $("aiSetup").hidden = eng !== "ai" || ready && !(more.length && byRule);
-  $("alsoNote").hidden = !more.length;
-  $("alsoNote").textContent = `選んだ難易度ごとに、${names}の譜面も作ります（合わせて${chosen.size * (1 + more.length)}個）。${!byRule ? "" : eng === "ai" ? `${names}は、osu!mania 用のAIを入れるまではルールで作ります。` : `${names}はルールで作ります。`}`;
+  const eng = checked("engine"), std = sets.some((s) => s.mode === "osu"), need = needAi();
+  const byRule = sets.filter((s) => s.mode !== "osu" && (eng === "style" || eng === "ai" && need.includes(rulesOf(s.mode))));
+  $("styleHow").hidden = !std; $("styleRow").hidden = eng !== "style";
+  $("holdsRow").hidden = !sets.some((s) => isMania(s.mode));
+  $("byRule").hidden = !byRule.length;
+  $("byRule").textContent = `${byRule.map((s) => modeName(s.mode)).join("、")} は${eng === "ai" ? "、AIを入れるまでは" : ""}ルールで作ります。`;
+  $("aiSize").textContent = `最初の1回だけ、${need.map((r) => r === "osu" ? "osu!" : r).join("、")} 用に約 ${(0.9 * need.length).toFixed(1)}GB のダウンロードが必要です。`;
+  $("aiSetup").hidden = eng !== "ai" || !need.length;
   $("carefulRow").hidden = eng !== "ai";
-  document.querySelector(".actions").hidden = eng === "ai" && !ready;
+  // 1つもAIで作れないなら、先にAIを入れてもらう
+  document.querySelector(".actions").hidden = eng === "ai" && (std ? !aiReady.osu : byRule.length === sets.length);
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
+  $("addSet").hidden = sets.length === MODES.length;
   $("stop").hidden = !making;
 }
 
@@ -206,11 +216,13 @@ function drawField() {
   const [W, H] = fit(field, fx); fx.clearRect(0, 0, W, H);
   if (!song) return;
   const m = maps[cur], t = now();
+  if (m?.mode === "taiko") return drawTaiko(m, t, W, H);
+  if (m?.mode === "catch") return drawCatch(m, t, W, H);
   if (m?.keys) return drawKeys(m, t, W, H);
   const s = Math.min(W / 620, H / 480), ox = (W - 512 * s) / 2, oy = (H - 384 * s) / 2;
   fx.translate(ox, oy); fx.scale(s, s);
   fx.strokeStyle = "#3d3670"; fx.lineWidth = 1.5; fx.strokeRect(0, 0, 512, 384);
-  if (!m) { fx.fillStyle = "#c9c5ec"; fx.font = "17px 'BIZ UDPGothic','Yu Gothic UI',sans-serif"; fx.textAlign = "center"; fx.fillText("難易度を選んで「譜面を作る」を押してください", 256, 196); return; }
+  if (!m) { fx.fillStyle = "#c9c5ec"; fx.font = "17px 'BIZ UDPGothic','Yu Gothic UI',sans-serif"; fx.textAlign = "center"; fx.fillText("★を決めて「譜面を作る」を押してください", 256, 196); return; }
   const pre = m.ar < 5 ? 1200 + 120 * (5 - m.ar) : 1200 - 150 * (m.ar - 5), R = 54.4 - 4.48 * m.cs;
   const a = lower(m.objects, t - 6000), z = lower(m.objects, t + pre);
   for (let i = z - 1; i >= a; i--) {
@@ -237,10 +249,16 @@ function drawField() {
   fx.globalAlpha = 1;
   const p = cursor(m, t); if (p) { fx.beginPath(); fx.arc(p[0], p[1], 8, 0, 7); fx.fillStyle = "#fff"; fx.fill(); fx.strokeStyle = "#ff8caa"; fx.lineWidth = 3; fx.stroke(); }
 }
+// osu!taiko: ノーツが右から流れてくる
+function drawTaiko(m, t, W, H) {
+}
+// osu!catch: 果物が上から落ちてくる
+function drawCatch(m, t, W, H) {
+}
 // osu!mania: ノーツが鍵に向かって落ちてくる
 function drawKeys(m, t, W, H) {
   const k = m.keys, w = Math.min(64, W * 0.9 / k), x0 = (W - w * k) / 2, line = H - Math.min(90, H * 0.2), pre = 620, Y = (at) => line - (at - t) / pre * line;
-  const tint = (c) => k % 2 && c === (k - 1) / 2 ? "#ffd76e" : Math.min(c, k - 1 - c) % 2 ? "#78c8ff" : "#f3f2fb";
+  const color = (c) => k % 2 && c === (k - 1) / 2 ? "#ffd76e" : Math.min(c, k - 1 - c) % 2 ? "#78c8ff" : "#f3f2fb";
   fx.fillStyle = "#1b1638"; fx.fillRect(x0, 0, w * k, H);
   fx.fillStyle = "#3d3670"; for (let c = 0; c <= k; c++) fx.fillRect(x0 + c * w - 0.75, 0, 1.5, H);
   const down = Array(k).fill(0), h = Math.max(10, w * 0.3);
@@ -249,13 +267,13 @@ function drawKeys(m, t, W, H) {
     if (t >= o.t) down[o.c] = Math.max(down[o.c], t < o.e ? 1 : 1 - (t - o.e) / 140);
     if (o.e <= t) continue;
     const x = x0 + o.c * w + 3, y = Math.min(line, Y(o.t));
-    fx.fillStyle = tint(o.c);
+    fx.fillStyle = color(o.c);
     if (o.hold) { const top = Y(o.e); fx.globalAlpha = t >= o.t ? 0.75 : 0.45; fx.fillRect(x + w * 0.1, top, w * 0.8 - 6, y - top); fx.globalAlpha = 1; }
     fx.beginPath(); fx.roundRect(x, y - h, w - 6, h, 4); fx.fill();
   }
   for (let c = 0; c < k; c++) {
     fx.fillStyle = "#37306a"; fx.beginPath(); fx.roundRect(x0 + c * w + 3, line + 8, w - 6, H - line - 18, 8); fx.fill();
-    if (down[c] > 0) { fx.globalAlpha = down[c]; fx.fillStyle = tint(c); fx.fill(); fx.globalAlpha = 1; }
+    if (down[c] > 0) { fx.globalAlpha = down[c]; fx.fillStyle = color(c); fx.fill(); fx.globalAlpha = 1; }
   }
   fx.fillStyle = "#ff8caa"; fx.fillRect(x0, line, w * k, 4);
 }
@@ -307,7 +325,7 @@ function listMaps() {
     b.append(s, h, v); b.onclick = () => { cur = i; listMaps(); sync(); }; row.append(b, x); return row;
   }));
   const m = maps[cur];
-  $("info").textContent = m ? `${m.objects.length}ノーツ、${m.keys ? `長押し${Math.round(m.objects.filter((o) => o.hold).length / m.objects.length * 100)}%` : `AR${m.ar}`}、OD${m.od}、全部${m.keys ? "MAX" : "300"}なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
+  $("info").textContent = m ? `${m.objects.length}ノーツ、${m.keys ? `長押し${Math.round(m.objects.filter((o) => o.hold).length / m.objects.length * 100)}%、` : m.mode === "taiko" ? "" : `AR${m.ar}、`}OD${m.od}、${{ osu: "全部300", taiko: "全部良", catch: "全部取る" }[m.mode] ?? "全部MAX"}なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
 }
 const mmss = (t) => `${Math.floor(t / 60000)}:${String(Math.floor(t / 1000) % 60).padStart(2, "0")}`;
 // 止まっているときは、何か変わったときだけ描く（AIの作成中に CPU と GPU を取り合わない）
@@ -324,16 +342,36 @@ function frame() {
 setInterval(schedule, 50); // 裏のタブでも音が途切れないように
 
 // ---- 操作 ------------------------------------------------------------------
-const chosen = new Map([["Normal", 2.3], ["Hard", 3.4], ["Insane", 4.7]]);
-$("stars").append(...LEVELS.map(([name, v], i) => {
-  const d = document.createElement("div"), b = document.createElement("button"), n = document.createElement("input");
-  d.style.setProperty("--c", ["#96ebaa", "#78c8ff", "#ffd76e", "#ff8caa", "#c9a4ff"][i]);
-  b.type = "button"; b.textContent = name === "Extra" ? "X" : name[0]; b.title = name; b.setAttribute("aria-label", name); b.setAttribute("aria-pressed", chosen.has(name));
-  n.type = "number"; n.min = 1; n.max = 9; n.step = 0.1; n.value = v; n.setAttribute("aria-label", `${name} の★`);
-  b.onclick = () => { chosen.has(name) ? chosen.delete(name) : chosen.set(name, +n.value); b.setAttribute("aria-pressed", chosen.has(name)); sync(); };
-  n.oninput = () => { chosen.set(name, +n.value); b.setAttribute("aria-pressed", true); sync(); };
-  d.append(b, n); return d;
-}));
+function listSets(focus) {
+  const el = (tag, set) => Object.assign(document.createElement(tag), set);
+  $("sets").replaceChildren(...sets.map((s, i) => {
+    const row = el("div", { className: "set" }), pick = el("select"), name = modeName(s.mode);
+    row.setAttribute("role", "group"); row.setAttribute("aria-label", `${name} の難易度`);
+    pick.append(...MODES.filter(([m]) => m === s.mode || !sets.some((x) => x.mode === m)).map(([m, n]) => new Option(n, m, false, m === s.mode)));
+    pick.setAttribute("aria-label", "遊び方"); pick.onchange = () => { s.mode = pick.value; setsChanged(); };
+    const pills = s.stars.map((x, k) => {
+      const p = el("span", { className: "pill" }), n = el("input", { type: "number", min: 1, max: 9, step: 0.1, value: x }), del = el("button", { type: "button", textContent: "×", title: "この難易度をやめる" });
+      n.setAttribute("aria-label", `${name} の★`); del.setAttribute("aria-label", `${name} ★${x} をやめる`); const look = () => { p.style.setProperty("--c", tint(s.stars[k])); n.style.width = `${Math.max(3, n.value.length) + 0.4}ch`; }; look();
+      n.oninput = () => { if (n.value) s.stars[k] = +n.value; look(); };
+      n.onchange = () => { if (!n.value) n.value = s.stars[k]; };
+      del.onclick = () => { s.stars.splice(k, 1); setsChanged(); };
+      p.append(n, del); if (focus === s && k === s.stars.length - 1) setTimeout(() => n.select()); return p;
+    });
+    const add = el("button", { type: "button", className: "add", textContent: "＋", title: "難易度を足す" }); add.setAttribute("aria-label", `${name} の難易度を足す`);
+    add.onclick = () => { const top = Math.max(0, ...s.stars); s.stars.push(PRESETS.find((x) => x > top) ?? Math.min(9, Math.round(top * 10 + 5) / 10)); setsChanged(s); };
+    const drop = el("button", { type: "button", className: "add", textContent: "−", title: `${name} を作らない`, hidden: sets.length < 2 });
+    drop.onclick = () => { sets.splice(i, 1); setsChanged(); };
+    row.append(pick, ...pills, add, drop); return row;
+  }));
+}
+// 手本は osu! の譜面専用。osu! を作らない間だけルールに替え、戻したら元に戻す
+let instead = false;
+const engine = (v) => { document.querySelector(`[name=engine][value=${v}]`).checked = true; };
+function setsChanged(focus) {
+  if (!sets.some((s) => s.mode === "osu")) { if (checked("engine") === "style") { instead = true; engine("rule"); } } else if (instead) { instead = false; if (checked("engine") === "rule") engine("style"); }
+  listSets(focus); sync();
+}
+$("addSet").onclick = () => { const s = { mode: MODES.find(([m]) => !sets.some((x) => x.mode === m))[0], stars: [...sets[sets.length - 1].stars] }; sets.push(s); setsChanged(); };
 $("file").onchange = (e) => { if (e.target.files[0]) load(e.target.files[0]); e.target.value = ""; };
 addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.add("over"); });
 addEventListener("dragleave", () => $("drop").classList.remove("over"));
@@ -353,24 +391,15 @@ $("earlier").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset")
 $("later").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset").value + 5 }));
 $("flip").onclick = () => setTempo(() => ({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) }));
 $("triple").onchange = () => setTempo(manual());
-document.querySelectorAll("[name=engine], [name=also]").forEach((r) => { r.onchange = sync; });
-// 手本は osu! の譜面専用。osu!mania にしている間だけルールに替え、戻したら元に戻す
-let instead = false;
-const engine = (v) => { document.querySelector(`[name=engine][value=${v}]`).checked = true; };
-document.querySelectorAll("[name=game]").forEach((r) => { r.onchange = () => {
-  if (checked("game") === "mania") { instead = checked("engine") === "style"; if (instead) engine("rule"); } else if (instead && checked("engine") === "rule") engine("style");
-  sync();
-}; });
+document.querySelectorAll("[name=engine]").forEach((r) => { r.onchange = () => { instead = false; sync(); }; });
 $("holds").oninput = (e) => { const v = +e.target.value; $("holdsOut").textContent = v < 0 ? "おまかせ" : v ? `${v}%` : "なし"; };
-// 次に入れるのが osu!mania 用のAIか
-const needMania = () => checked("game") === "mania" || also().length > 0 && aiReady.std;
 // 途中でやめられる作業
 const long = (fn) => during("始めています", async () => {
   making = true; $("stop").disabled = false; sync();
   try { await fn(); } finally { making = false; }
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
-$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { mania: needMania() })); await status(); });
+$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { rules: needAi() })); await status(); });
 for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).onchange = rename;
 $("other").onclick = () => during("曲を閉じています", async () => {
   stop(); song = buffer = null; maps = []; cur = 0; sel = null;
@@ -382,8 +411,8 @@ $("backFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = 
 const setBackground = (f) => during("背景を入れています", async () => { checkSize([f]); await api(`/api/song/${song.id}/background`, { method: "POST", body: f }); setBack(true); });
 $("backClear").onclick = () => during("背景を外しています", async () => { await api(`/api/song/${song.id}/background`, { method: "DELETE" }); setBack(false); });
 const make = (replace) => long(async () => {
-  const mania = checked("game") === "mania", holds = +$("holds").value, more = also();
-  const q = { keys: mania ? +$("keys").value : null, also: more, holds: (mania || more.length) && holds >= 0 ? holds / 100 : null, engine: checked("engine"), style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
+  const holds = +$("holds").value;
+  const q = { sets, holds: holds < 0 ? null : holds / 100, engine: checked("engine"), style: $("style").value, density: +$("density").value, careful: $("careful").checked, replace };
   let v;
   // 失敗しても、途中までできた譜面は残っている
   try { v = await wait(await post(`/api/song/${song.id}/make`, q)); } catch (e) { setAll(await api(`/api/song/${song.id}`)); throw e; }
@@ -439,8 +468,8 @@ function setStyles(list, pick) {
 async function status() {
   const s = await api("/api/status");
   if (document.activeElement !== $("creator")) $("creator").value = s.creator;
-  aiReady = { std: s.ai, mania: s.ai_mania }; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }
-status(); listSongs(); sync(); frame();
+status(); listSongs(); listSets(); sync(); frame();

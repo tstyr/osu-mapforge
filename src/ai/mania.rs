@@ -191,7 +191,7 @@ pub fn tidy(bm: &mut Beatmap) {
 mod tests {
     use super::*;
     use crate::npz::Npz;
-    use crate::osufile::{MANIA, TimingPoint, column_x};
+    use crate::osufile::{TimingPoint, column_x};
 
     /// 本家が書いている最中に禁止したものと、1語ごとに同じか。
     #[test]
@@ -219,7 +219,7 @@ mod tests {
         let note = |t, c| HitObject::circle(t, column_x(c, 4), 192);
         let hold = |t, e, c| HitObject { kind: osufile::Kind::Hold, end_time: e, ..note(t, c) };
         let mut m = Beatmap {
-            mode: MANIA,
+            mode: 3,
             cs: 4.0,
             timing: vec![TimingPoint::red(0.0, 400.0, 4)],
             objects: vec![
