@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mapforge::ai::{self, Device};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
 use mapforge::project::{Maker, Project};
 use mapforge::style::Style;
-use mapforge::{check, paths, web};
+use mapforge::{check, paths, video, web};
 
 /// 好きな曲から osu! の譜面を作る。何も付けずに起動すると、ブラウザの画面が開きます。
 #[derive(Parser)]
@@ -47,6 +47,15 @@ enum Cmd {
     },
     /// 使えるGPUを表示する
     Gpus,
+    /// 譜面 (.osz) をオートで遊ぶ動画を作る（最初の1回だけ、約 35MB をダウンロード）
+    Video {
+        osz: PathBuf,
+        /// 難易度名。1つしか入っていなければ省略できる
+        version: Option<String>,
+        /// 出力先の .mp4。省略すると .osz の隣
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -175,6 +184,26 @@ fn make(a: Make) -> Result<()> {
     Ok(())
 }
 
+fn video(osz: PathBuf, version: Option<String>, out: Option<PathBuf>) -> Result<()> {
+    let bytes = std::fs::read(&osz).with_context(|| format!("{} を読めません", osz.display()))?;
+    let version = match (version, video::versions(&bytes)?) {
+        (Some(v), _) => v,
+        (None, mut all) if all.len() == 1 => all.remove(0),
+        (None, all) => anyhow::bail!("難易度名を付けてください: {}", all.join(" / ")),
+    };
+    let out = out.unwrap_or_else(|| {
+        let stem = osz.file_stem().unwrap_or_default().to_string_lossy();
+        osz.with_file_name(format!("{stem} [{}].mp4", mapforge::osufile::safe_name(&version)))
+    });
+    let (stop, say) = (Default::default(), |s: &str| println!("{s}"));
+    if !video::ready() {
+        video::setup(&stop, &say)?;
+    }
+    video::render(&bytes, &version, &out, &stop, &say)?;
+    println!("完成: {}", out.display());
+    Ok(())
+}
+
 fn main() {
     let say = |s: &str| println!("{s}");
     let run = || -> Result<()> {
@@ -200,6 +229,7 @@ fn main() {
                 println!("{} 譜面 / {} ノーツを「{name}」として覚えました", s.maps(), s.len());
                 Ok(())
             }
+            Some(Cmd::Video { osz, version, out }) => video(osz, version, out),
             Some(Cmd::AiSetup) => ai::setup::setup(&Default::default(), &say),
             Some(Cmd::AiTest { on }) => {
                 anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");
