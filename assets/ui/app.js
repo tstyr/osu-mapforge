@@ -286,6 +286,69 @@ function drawTaiko(m, t, W, H) {
 }
 // osu!catch: 果物が上から落ちてくる
 function drawCatch(m, t, W, H) {
+  const s = Math.min(W / 580, H / 420), top = (W - 512 * s) / 2, line = H / s - 50, half = 53.375 * (1.7 - 0.14 * m.cs);
+  const pre = m.ar < 5 ? 1200 + 120 * (5 - m.ar) : 1200 - 150 * (m.ar - 5), R = 54.4 - 4.48 * m.cs, all = m.fall ??= pour(m, half);
+  const size = { fruit: R, drop: R * 0.45, tiny: R * 0.24, banana: R * 0.6 }, a = lower(all, t - 260);
+  fx.translate(top, 0); fx.scale(s, s);
+  fx.fillStyle = "#1b1638"; fx.fillRect(0, 0, 512, H / s); fx.fillStyle = "#3d3670"; fx.fillRect(-1.5, 0, 1.5, H / s); fx.fillRect(512, 0, 1.5, H / s);
+  for (let i = lower(all, t + pre) - 1; i >= a; i--) {
+    const o = all[i], r = size[o.kind], late = t - o.t, y = line - r * 0.6 + late / pre * (line + R);
+    if (late > 0) { // 取ったものは皿の上ではじけ、バナナはそのまま落ちる
+      fx.globalAlpha = Math.max(0, 1 - late / 200); fx.beginPath();
+      if (o.kind === "banana") { banana(o.x, y, r); } else if (o.kind !== "tiny") { fx.arc(o.x, line - r * 0.6, r * (1 + late / 300), 0, 7); fx.strokeStyle = o.hyper ? "#ff3d5e" : COLORS[o.ci % 4]; fx.lineWidth = 3; fx.stroke(); }
+      fx.globalAlpha = 1; continue;
+    }
+    if (o.kind === "banana") { banana(o.x, y, r); continue; }
+    if (o.hyper) { fx.beginPath(); fx.arc(o.x, y, r * 1.22, 0, 7); fx.fillStyle = "#ff3d5e"; fx.fill(); }
+    fx.beginPath(); fx.arc(o.x, y, r * 0.93, 0, 7); fx.fillStyle = COLORS[o.ci % 4]; fx.fill();
+    if (o.kind !== "tiny") { fx.strokeStyle = "#fff"; fx.lineWidth = r * 0.13; fx.stroke(); }
+  }
+  const [x, hyper] = plate(all, t);
+  fx.fillStyle = hyper ? "#ff3d5e" : "#f3f2fb"; fx.beginPath(); fx.roundRect(x - half, line, half * 2, 9, 4.5); fx.fill();
+  fx.beginPath(); fx.moveTo(x - half * 0.72, line + 11); fx.lineTo(x + half * 0.72, line + 11); fx.quadraticCurveTo(x + half * 0.5, line + 34, x, line + 34); fx.quadraticCurveTo(x - half * 0.5, line + 34, x - half * 0.72, line + 11); fx.fill();
+}
+function banana(x, y, r) { fx.beginPath(); fx.ellipse(x, y, r, r * 0.5, -0.6, 0, 7); fx.fillStyle = "#ffe14d"; fx.fill(); }
+// 受け皿に落ちてくるものの列。粒の出方とハイパーダッシュの条件は src/catch.rs と同じ
+function pour(m, half) {
+  const out = [], put = (o, t, x, kind) => out.push({ t, x: Math.max(0, Math.min(512, x)), kind, ci: o.ci });
+  for (const o of m.objects) {
+    if (o.spin) {
+      let gap = o.e - o.t; while (gap > 100) gap /= 2;
+      if (gap > 0) for (let t = o.t, k = 1; t <= o.e; t += gap, k++) put(o, t, (k * 0.618 + o.t * 0.37) % 1 * 512, "banana");
+      continue;
+    }
+    if (!o.p) { put(o, o.t, o.x, "fruit"); continue; }
+    const beat = (song.segments.findLast((g) => g[0] <= o.t + 1) ?? song.segments[0])[1], span = (o.e - o.t) / o.s, marks = [[o.t, "fruit"]];
+    for (let k = 0; k < o.s; k++) {
+      const ticks = []; for (let d = beat; d < span - 10; d += beat) ticks.push(o.t + k * span + (k % 2 ? span - d : d));
+      marks.push(...ticks.sort((a, b) => a - b).map((t) => [t, "drop"])); if (k + 1 < o.s) marks.push([o.t + (k + 1) * span, "fruit"]);
+    }
+    marks.push([Math.max((o.t + o.e) / 2, o.e - 36)], [o.e, "fruit"]);
+    marks.forEach(([t, kind], i) => {
+      const from = i ? marks[i - 1][0] : t, since = Math.trunc(t) - Math.trunc(from); let gap = since; while (gap > 100) gap /= 2;
+      if (since > 80) for (let k = 1; k * gap < since - 0.01; k++) put(o, from + k * gap, ball(o, from + k * gap)[0], "tiny");
+      if (kind) put(o, t, ball(o, t)[0], kind);
+    });
+  }
+  out.sort((a, b) => a.t - b.t);
+  let last = null, dir = 0, excess = half;
+  for (const o of out) {
+    if (o.kind === "tiny" || o.kind === "banana") continue;
+    if (last) {
+      const d = o.x > last.x ? 1 : -1, left = Math.trunc(o.t) - Math.trunc(last.t) - 1000 / 240 + (d === dir ? excess : half) - Math.abs(o.x - last.x);
+      last.hyper = left < 0; excess = left < 0 ? half : Math.min(left, half); dir = d;
+    }
+    last = o;
+  }
+  return out;
+}
+// 受け皿の x と、ハイパーダッシュ中か。次に間に合うように、歩き以上の速さで動く
+function plate(all, t) {
+  const k = lower(all, t + 0.01), ok = (o) => o && o.kind !== "banana"; let i = k - 1, j = k;
+  while (i >= 0 && !ok(all[i])) i--; while (j < all.length && !ok(all[j])) j++;
+  const a = all[i], b = all[j]; if (!a || !b) return [(a || b)?.x ?? 256, false];
+  const far = Math.abs(b.x - a.x), speed = Math.max(0.5, far / Math.max(1, b.t - a.t)), left = Math.min(far, (b.t - t) * speed);
+  return [b.x - Math.sign(b.x - a.x) * left, !!a.hyper];
 }
 // osu!mania: ノーツが鍵に向かって落ちてくる
 function drawKeys(m, t, W, H) {
