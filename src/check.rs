@@ -31,10 +31,12 @@ pub fn problems(bm: &Beatmap, audio_ms: f64) -> Vec<String> {
     if !bm.has_red() {
         return vec!["赤線がありません".into()];
     }
+    // catch では縦の位置は遊びに関わらない
+    let flat = bm.game() == Mode::Catch;
     let mut out = vec![];
     for (i, o) in bm.objects.iter().enumerate() {
         let mut bad = |what: &str| out.push(format!("{}ms: {what}", o.time));
-        if !(0..=WIDTH as i32).contains(&o.x) || !(0..=HEIGHT as i32).contains(&o.y) {
+        if !(0..=WIDTH as i32).contains(&o.x) || !flat && !(0..=HEIGHT as i32).contains(&o.y) {
             bad("画面外");
         }
         if let Some(keys) = bm.keys() {
@@ -62,8 +64,9 @@ pub fn problems(bm: &Beatmap, audio_ms: f64) -> Vec<String> {
             if (o.time as f64 + bm.slider_duration(o) - o.end_time as f64).abs() > 3.0 {
                 bad("スライダーの長さと速度が合わない");
             }
-            let seen =
-                |p: &(f64, f64)| (-1.0..=WIDTH + 1.0).contains(&p.0) && (-1.0..=HEIGHT + 1.0).contains(&p.1);
+            let seen = |p: &(f64, f64)| {
+                (-1.0..=WIDTH + 1.0).contains(&p.0) && (flat || (-1.0..=HEIGHT + 1.0).contains(&p.1))
+            };
             if !curve_path(o, 4.0).iter().all(seen) {
                 bad("スライダーが画面外");
             }

@@ -406,7 +406,14 @@ pub(crate) fn trim_sliders(mut lab: Vec<u8>, share: f64, seed: u64) -> Vec<u8> {
     lab
 }
 
-fn to_notes(lab: &[u8], g: &Grid, song: &Song, shell: &Beatmap, stars: f64, energy: &[f64]) -> Vec<Note> {
+pub(crate) fn to_notes(
+    lab: &[u8],
+    g: &Grid,
+    song: &Song,
+    shell: &Beatmap,
+    stars: f64,
+    energy: &[f64],
+) -> Vec<Note> {
     let mut out: Vec<Note> = vec![];
     let bars = (lookup(&COMBO, stars) / METER as f64).round_ties_even();
     let every = if bars > 0.0 { bars } else { 0.5 }; // 小節数。0.5 は2拍ごと
@@ -506,6 +513,9 @@ pub fn splice(song: &Song, old: &Made, new: &Made, start_ms: i32, end_ms: i32) -
         }
     }
     bm.timing = splice_timing(&old.beatmap.timing, &new.beatmap.timing, start_ms as f64, end_ms as f64);
+    if bm.game() == Mode::Catch {
+        catch::join(&mut bm, old.stars, start_ms, end_ms);
+    }
     set_breaks(&mut bm);
     let issues = check::problems(&bm, song.features.duration * 1000.0);
     Ok(Made { stars: check::stars(&bm)?, beatmap: bm, issues, ..old.clone() })
