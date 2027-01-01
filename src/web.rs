@@ -24,7 +24,7 @@ use crate::check;
 use crate::generate::{Engine, Hints, Options};
 use crate::osufile::{KEYS, Kind, curve_path, safe_name};
 use crate::paths;
-use crate::project::{Maker, Project};
+use crate::project::{self, Maker, Project};
 use crate::roman::romanize;
 use crate::store::{self, Entry};
 use crate::style::{self, Style};
@@ -238,6 +238,7 @@ fn app(device: Device) -> Router {
         .route("/api/song/{id}/osz", post(osz))
         .route("/api/song/{id}/video/{map}", post(make_video))
         .route("/api/video/{token}", get(get_video))
+        .route("/api/creator", post(set_creator))
         .route("/api/skin", post(set_skin).delete(no_skin))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
@@ -260,6 +261,7 @@ async fn status(State(app): Shared) -> Json<Value> {
         "styles": style_names(),
         "video": video::ready(),
         "skin": video::skin_name(),
+        "creator": project::creator(),
         "songs": !paths::osu_songs().is_empty(),
     }))
 }
@@ -600,16 +602,7 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
         let name = if engine == Engine::Style { q.style } else { String::new() };
         let style = if engine == Engine::Style { load_style(&name)? } else { None };
         let seed = fastrand::u64(..1 << 40);
-        let opt = Options {
-            engine,
-            style,
-            seed,
-            density,
-            slider: holds,
-            keys: q.keys,
-            careful: q.careful,
-            ..Default::default()
-        };
+        let opt = Options { engine, style, seed, density, slider: holds, keys: q.keys, careful: q.careful };
         // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
         let p = s.project.read().unwrap().clone();
         let (mut added, mut trouble) = (vec![], None);
@@ -719,6 +712,17 @@ async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> R
         *me.video.lock().unwrap() = Some((token.clone(), format!("{name} [{}].mp4", safe_name(&version))));
         Ok(json!({ "video": token }))
     })
+}
+
+#[derive(Deserialize)]
+struct Creator {
+    name: String,
+}
+
+/// 譜面の作者名を覚える。どの曲にも使う。
+async fn set_creator(Json(q): Json<Creator>) -> Reply {
+    let work = move || project::set_creator(&q.name).map(|_| json!({ "creator": project::creator() }));
+    Ok(Json(aside(work).await?))
 }
 
 /// 動画に使うスキンを覚える。

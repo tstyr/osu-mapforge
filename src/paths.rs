@@ -55,6 +55,17 @@ pub fn find_style(name: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// osu! の設定ファイル（lazer、stable の順）。ユーザー名を知るためだけに読む。
+pub fn osu_settings() -> Vec<PathBuf> {
+    let at = |key: &str, rest: &str| std::env::var_os(key).map(|d| PathBuf::from(d).join(rest));
+    let stable = at("LOCALAPPDATA", "osu!").and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten();
+    let stable = stable.flatten().map(|e| e.path()).filter(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with("osu!.") && name.ends_with(".cfg") && name != "osu!.cfg"
+    });
+    at("APPDATA", "osu/game.ini").into_iter().chain(stable).collect()
+}
+
 /// PCに入っている osu! の譜面の置き場所（stable の Songs と、lazer の files）。
 pub fn osu_songs() -> Vec<PathBuf> {
     let at = |key: &str, rest: &str| std::env::var_os(key).map(|d| PathBuf::from(d).join(rest));

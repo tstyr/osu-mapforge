@@ -157,6 +157,13 @@ pub fn load(id: &str) -> Result<(Project, Vec<Entry>)> {
     );
     let s: Saved<Vec<Entry>> = serde_json::from_slice(&raw)
         .context("前に保存した内容を読めませんでした。「前の続き」の × で消すと、作り直せます")?;
+    let mut maps = s.maps;
+    for m in &mut maps {
+        // v0.3.0 までは、難易度名とタグに作り方を入れていた
+        let b = &mut m.made.beatmap;
+        b.version = b.version.strip_prefix("AI ").unwrap_or(&b.version).into();
+        b.tags.clear();
+    }
     let mut p = Project::open(&source(&d)?, Hints::default())?;
     let song = &mut p.song;
     (song.title, song.artist) = (s.title, s.artist);
@@ -166,7 +173,7 @@ pub fn load(id: &str) -> Result<(Project, Vec<Entry>)> {
         let body = fs::read(d.join(safe_name(&n))).ok()?;
         Some(Arc::new((n, body)))
     });
-    Ok((p, s.maps))
+    Ok((p, maps))
 }
 
 #[derive(Deserialize)]

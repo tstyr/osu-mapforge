@@ -195,7 +195,6 @@ pub struct Options {
     pub slider: Option<f64>,
     /// osu!mania の鍵数。None なら osu!standard
     pub keys: Option<u8>,
-    pub creator: String,
     /// AI: ★が狙いから外れたら、近いものができるまで何回か作り直す
     pub careful: bool,
 }
@@ -209,7 +208,6 @@ impl Default for Options {
             density: 1.0,
             slider: None,
             keys: None,
-            creator: "mapforge".into(),
             careful: false,
         }
     }
@@ -325,17 +323,10 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
 pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
     let segments = &song.tempo.segments;
     let beat = median(&segments.iter().map(|s| s.beat_length).collect::<Vec<_>>());
-    let how = match opt.engine {
-        Engine::Style => "style 自動生成 手本から合成",
-        Engine::Rule => "rule 自動生成 ルール",
-        Engine::Ai => "ai 自動生成 Mapperatorinator",
-    };
     let mut bm = Beatmap {
         title: song.title.clone(),
         artist: song.artist.clone(),
-        creator: opt.creator.clone(),
         version: level_name(stars).into(),
-        tags: format!("mapforge auto-generated {how}"),
         ar: lookup1(&AR, stars),
         od: lookup1(&OD, stars),
         cs: lookup1(&CS, stars),

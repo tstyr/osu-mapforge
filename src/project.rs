@@ -1,15 +1,48 @@
 //! 1曲ぶんの作業: 読み込み、3つの作り方の使い分け、.osz にまとめる所まで。
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::ai::{self, Device, Job, Known, Model, Ruleset};
 use crate::background;
 use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
 use crate::osufile::{Beatmap, TimingPoint, pack_osz, safe_name};
+use crate::paths;
+
+const NOBODY: &str = "mapforge";
+
+fn creator_file() -> PathBuf {
+    paths::home().join("creator.txt")
+}
+
+/// 譜面の作者名。一度決めたら、どの曲の .osz にもこれを入れる。
+/// 投稿には osu! のユーザー名と同じである必要があるので、決めるまではそれを使う。
+pub fn creator() -> String {
+    let set = fs::read_to_string(creator_file()).unwrap_or_default().trim().to_string();
+    if !set.is_empty() {
+        return set;
+    }
+    let found = paths::osu_settings().iter().find_map(|f| user_name(&fs::read_to_string(f).ok()?));
+    found.unwrap_or_else(|| NOBODY.into())
+}
+
+/// osu! の設定に残っているユーザー名。メールアドレスでログインしていれば使わない。
+fn user_name(settings: &str) -> Option<String> {
+    let all = settings.lines().filter_map(|l| l.split_once('='));
+    let name = all.filter(|(k, _)| k.trim() == "Username").map(|(_, v)| v.trim()).next()?;
+    (!name.is_empty() && !name.contains('@')).then(|| name.into())
+}
+
+/// 作者名を覚える。空なら元に戻す。
+pub fn set_creator(name: &str) -> Result<()> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(50).collect();
+    fs::create_dir_all(paths::home())?;
+    fs::write(creator_file(), name.trim()).context("作者名を保存できませんでした")
+}
 
 #[derive(Clone)]
 pub struct Project {
@@ -44,10 +77,12 @@ impl Project {
     /// (ファイル名, 中身)。同じ名前の難易度には番号を付けて区別する。
     pub fn package<'a>(&self, maps: impl IntoIterator<Item = &'a Made>) -> Result<(String, Vec<u8>)> {
         let mut out: Vec<Beatmap> = vec![];
+        let creator = creator();
         for m in maps {
             let mut b = m.beatmap.clone();
             (b.title, b.artist) = (self.song.title.clone(), self.song.artist.clone());
             (b.title_ascii, b.artist_ascii) = (self.song.title_ascii.clone(), self.song.artist_ascii.clone());
+            b.creator = creator.clone();
             b.audio_filename = self.audio.0.clone();
             b.background = self.background.as_ref().map_or(String::new(), |g| g.0.clone());
             let base = b.version.clone();
@@ -170,6 +205,14 @@ impl Maker {
 mod tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn finds_the_user_name() {
+        assert_eq!(user_name("Ruleset = osu\r\nUsername = Some One\r\nToken = x").unwrap(), "Some One");
+        for s in ["", "Username = \n", "Username = a@example.com", "LastUsername = x"] {
+            assert_eq!(user_name(s), None, "{s}");
+        }
+    }
 
     /// モデルと GPU がある PC でだけ動く。
     #[test]

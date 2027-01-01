@@ -110,6 +110,8 @@ const rename = () => during("名前を変えています", async () => {
   const q = Object.fromEntries(NAMES.map(([id, k]) => [k, $(id).value]));
   try { setNames(await post(`/api/song/${song.id}/names`, q), q); } catch (e) { setNames(song); throw e; }
 }, true);
+// 作者名は曲ごとではなく、ずっと同じものを使う
+$("creator").onchange = () => during("作者名を覚えています", async () => { $("creator").value = (await post("/api/creator", { name: $("creator").value })).creator; }, true);
 
 async function listSongs() {
   const all = await api("/api/songs");
@@ -429,6 +431,7 @@ function setStyles(list, pick) {
 }
 async function status() {
   const s = await api("/api/status");
+  if (document.activeElement !== $("creator")) $("creator").value = s.creator;
   aiReady = { std: s.ai, mania: s.ai_mania }; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();

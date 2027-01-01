@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mapforge::ai::{self, Device, Ruleset};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
-use mapforge::project::{Maker, Project};
+use mapforge::project::{self, Maker, Project};
 use mapforge::roman::romanize;
 use mapforge::style::Style;
 use mapforge::{background, check, paths, video, web};
@@ -139,6 +139,9 @@ struct Make {
     title_ascii: Option<String>,
     #[arg(long)]
     artist_ascii: Option<String>,
+    /// 譜面の作者名。次からも使う
+    #[arg(long)]
+    creator: Option<String>,
     /// 背景の画像。省略すると、曲に埋め込まれた画像
     #[arg(long)]
     background: Option<PathBuf>,
@@ -157,6 +160,9 @@ struct Make {
 
 fn make(a: Make) -> Result<()> {
     println!("曲を解析しています…");
+    if let Some(c) = &a.creator {
+        project::set_creator(c)?;
+    }
     let hints = Hints { bpm: a.bpm, offset_ms: a.offset, div: a.div.and_then(|d| d.parse().ok()) };
     let mut p = Project::open(&a.audio, hints)?;
     let s = &mut p.song;
@@ -196,7 +202,6 @@ fn make(a: Make) -> Result<()> {
         slider: a.holds,
         keys: a.keys,
         careful: a.careful,
-        ..Default::default()
     };
     let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
     let mut maker = Maker::new(a.on.device(), Arc::default());

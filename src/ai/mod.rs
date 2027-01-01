@@ -344,8 +344,8 @@ fn attempt(
     let got = check::stars(&bm)?;
     // 狙いどおりとは限らないので、結果で名付ける
     bm.version = match bm.keys() {
-        Some(k) => format!("AI {}", crate::mania::name(k, got)),
-        None => format!("AI {}", level_name(got)),
+        Some(k) => crate::mania::name(k, got),
+        None => level_name(got).into(),
     };
     if range.is_none() && (got - stars).abs() > 0.7 {
         issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
