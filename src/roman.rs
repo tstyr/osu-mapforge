@@ -362,7 +362,10 @@ fn kana_run(run: &[char], followed: bool, out: &mut Vec<Token>) {
                 push_particle("no", out);
                 piece = &piece[1..];
             }
-            let next = (i + 1 < parts.len() || followed) && piece.len() > 1 && piece.ends_with(&['の']);
+            let next = (i + 1 < parts.len() || followed) && piece.len() > 1
+                && piece.ends_with(&['の'])
+                // この・その・あの・どの は1語
+                && !matches!(piece, ['こ' | 'そ' | 'あ' | 'ど', 'の']);
             push_word(&piece[..piece.len() - usize::from(next)], out);
             if next {
                 push_particle("no", out);
@@ -657,7 +660,7 @@ mod tests {
             ("ＡＢＣ　１２３！？", "ABC 123!?"),
             ("「ゆめ」。【MV】、ほし", "\"Yume\". [MV], Hoshi"),
             ("ラブ★ソング〜りみっくす〜", "Rabu*Songu~Rimikkusu~"),
-            ("Beyoncé Motörhead Straße", "Beyonce Motorhead Strasse"),
+            ("Café Über Straße", "Cafe Uber Strasse"),
             ("e\u{301} Ⅱ ①", "e II 1"),
         ]);
     }
@@ -674,6 +677,7 @@ mod tests {
             ("サボるエモい", "Saboru Emoi"),
             ("ハッピー・シンセサイザ", "Happii Shinsesaiza"),
             ("もののけ", "Mononoke"),
+            ("このセカイ あのコ", "Kono Sekai Ano Ko"),
         ]);
     }
 
