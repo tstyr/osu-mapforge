@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{self, FPS, Features, METER, Tempo};
 use crate::audio;
 use crate::check;
+use crate::mania;
 use crate::math::*;
-use crate::osufile::{Beatmap, CLAP, FINISH, TimingPoint};
+use crate::osufile::{Beatmap, CLAP, FINISH, MANIA, TimingPoint};
 use crate::placement::{Note, Placer};
 use crate::rhythm::{self, CIRCLE, Grid, HEAD, HOLD, Listener, NONE, REPEAT, TAIL, is_hit};
 use crate::style::Style;
@@ -21,6 +22,9 @@ const AR: [f64; 10] = [3.0, 3.5, 5.0, 6.0, 8.0, 8.7, 9.0, 9.2, 9.4, 9.7];
 const OD: [f64; 10] = [2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 8.0, 8.5, 9.0, 9.2];
 const CS: [f64; 10] = [3.0, 3.0, 3.2, 3.7, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0];
 const HP: [f64; 10] = [2.0, 2.3, 3.0, 4.0, 5.0, 5.4, 5.5, 6.0, 5.7, 5.0];
+/// osu!mania の OD と HP。手元に実譜面がないので、ランク譜面の慣例による目安
+const MANIA_OD: [f64; 10] = [6.0, 6.5, 7.0, 7.3, 7.7, 8.0, 8.0, 8.3, 8.5, 8.8];
+const MANIA_HP: [f64; 10] = [6.5, 7.0, 7.3, 7.5, 7.8, 8.0, 8.0, 8.0, 8.0, 8.0];
 /// スライダー px/秒
 const SPEED: [f64; 10] = [157.0, 240.0, 285.0, 333.0, 408.0, 469.0, 514.0, 567.0, 662.0, 800.0];
 /// 新しいコンボの間隔(拍)
@@ -187,8 +191,10 @@ pub struct Options {
     pub seed: u64,
     /// ノーツ量の倍率
     pub density: f64,
-    /// スライダー率。None なら手本か標準値
+    /// スライダー率（osu!mania では長押しの率）。None なら手本か標準値
     pub slider: Option<f64>,
+    /// osu!mania の鍵数。None なら osu!standard
+    pub keys: Option<u8>,
     pub creator: String,
     /// AI: ★が狙いから外れたら、近いものができるまで何回か作り直す
     pub careful: bool,
@@ -202,6 +208,7 @@ impl Default for Options {
             seed: 1,
             density: 1.0,
             slider: None,
+            keys: None,
             creator: "mapforge".into(),
             careful: false,
         }
@@ -221,7 +228,7 @@ pub struct Made {
 }
 
 /// 無音に近い所は休みにする。
-fn active_ticks(song: &Song, g: &Grid) -> Vec<bool> {
+pub(crate) fn active_ticks(song: &Song, g: &Grid) -> Vec<bool> {
     let f = &song.features;
     let limit = quiet_limit(f);
     let loud = smooth(&f.loud, (FPS * 0.5) as usize);
@@ -246,6 +253,12 @@ fn energy_curve(song: &Song, g: &Grid) -> Vec<f64> {
 }
 
 pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> Result<Made> {
+    if let Some(keys) = opt.keys {
+        if opt.engine == Engine::Style {
+            bail!("手本は osu!standard 専用です。osu!mania はルールかAIで作ってください");
+        }
+        return mania::make_map(song, keys, stars, opt, log);
+    }
     let stars = stars.clamp(1.0, 9.0);
     let f = &song.features;
     let g = Grid::new(&song.tempo, (song.start - 0.05).max(0.0), song.end, song.div);
@@ -331,6 +344,12 @@ pub(crate) fn timing_shell(song: &Song, stars: f64, opt: &Options) -> Beatmap {
         timing: red_lines(&song.tempo),
         ..Default::default()
     };
+    if let Some(keys) = opt.keys {
+        (bm.mode, bm.cs, bm.slider_multiplier) = (MANIA, keys as f64, 1.4);
+        (bm.od, bm.hp) = (lookup1(&MANIA_OD, stars), lookup1(&MANIA_HP, stars));
+        bm.ar = 5.0; // mania では使われない
+        bm.version = mania::name(keys as i32, stars);
+    }
     add_kiai(&mut bm, &song.kiai);
     let first = segments[0].time;
     let peak = song.kiai.first().map_or(first + (song.end - first) * 0.4, |k| k.0);
@@ -379,7 +398,7 @@ fn slider_match(m: &Listener, hits: &[bool], seed: u64, share: f64, act: &[bool]
 }
 
 /// ルール版はスライダーが多すぎるので、狙いの率まで円に戻す。
-fn trim_sliders(mut lab: Vec<u8>, share: f64, seed: u64) -> Vec<u8> {
+pub(crate) fn trim_sliders(mut lab: Vec<u8>, share: f64, seed: u64) -> Vec<u8> {
     let mut heads: Vec<usize> = (0..lab.len()).filter(|&i| lab[i] == HEAD).collect();
     let keep = (share * lab.iter().filter(|l| is_hit(**l)).count() as f64) as usize;
     fastrand::Rng::with_seed(seed).shuffle(&mut heads);
@@ -468,12 +487,14 @@ fn to_notes(lab: &[u8], g: &Grid, song: &Song, shell: &Beatmap, stars: f64, ener
 
 pub fn set_breaks(bm: &mut Beatmap) {
     const LEAD: i32 = 1000; // 再開の前に、次のノーツが見える時間を残す
-    bm.breaks = bm
-        .objects
-        .windows(2)
-        .filter(|w| w[1].time - w[0].end() > 200 + LEAD + 2500)
-        .map(|w| (w[0].end() + 200, w[1].time - LEAD))
-        .collect();
+    bm.breaks.clear();
+    let mut end = i32::MAX; // ここまでは何かを押している。mania では長押しが次のノーツより後まで続く
+    for o in &bm.objects {
+        if o.time > end.saturating_add(200 + LEAD + 2500) {
+            bm.breaks.push((end + 200, o.time - LEAD));
+        }
+        end = if end == i32::MAX { o.end() } else { end.max(o.end()) };
+    }
 }
 
 /// start..end だけ new に差し替え、残りは old のまま使う。
@@ -483,8 +504,13 @@ pub fn splice(song: &Song, old: &Made, new: &Made, start_ms: i32, end_ms: i32) -
     let mut all: Vec<_> = keep.chain(fresh).cloned().collect();
     all.sort_by_key(|o| o.time);
     let mut bm = Beatmap { objects: vec![], ..old.beatmap.clone() };
+    // mania では同じ鍵どうしだけが重なれない
+    let (keys, gap) = (bm.keys(), if bm.keys().is_some() { 38 } else { 10 });
+    let mut free = vec![i32::MIN; keys.unwrap_or(1) as usize];
     for o in all {
-        if bm.objects.last().is_none_or(|p| o.time >= p.end() + 10) {
+        let free = &mut free[keys.map_or(0, |k| o.column(k)) as usize];
+        if o.time >= *free {
+            *free = o.end() + gap;
             bm.objects.push(o);
         }
     }

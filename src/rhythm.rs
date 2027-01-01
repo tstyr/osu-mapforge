@@ -304,20 +304,40 @@ pub fn target_density(stars: f64) -> f64 {
     -0.2 + 0.786 * stars
 }
 
+fn onset(x: &[f32; 7]) -> f32 {
+    0.9 * x[0] + 0.7 * x[1] + x[2] + 0.5 * x[3]
+}
+
+/// 目盛りごとの音の強さ。拍の頭は少し強いとみなす。
+pub fn strength(f: &Features, g: &Grid) -> Vec<f32> {
+    let weight = [0.8, 0.0, 0.3, 0.0];
+    let bar = |i: usize| if g.pos[i] == 0 { 0.5 } else { 0.0 };
+    tick_features(f, g).iter().enumerate().map(|(i, x)| onset(x) + weight[g.quarter(i)] + bar(i)).collect()
+}
+
 /// 学習なし。打点の強さと拍の重みだけで選ぶ。
 pub fn by_rules(f: &Features, g: &Grid, stars: f64, count: usize, active: Option<&[bool]>) -> Vec<u8> {
+    by_rules_apart(f, g, stars, count, active, min_gap_ticks(g, stars))
+}
+
+/// gap は、ノーツの間にあける目盛りの数。
+pub fn by_rules_apart(
+    f: &Features,
+    g: &Grid,
+    stars: f64,
+    count: usize,
+    active: Option<&[bool]>,
+    gap: usize,
+) -> Vec<u8> {
     let x = tick_features(f, g);
     let quarter = interp(stars, &[3.0, 6.0], &[-0.35, 0.15]) as f32; // 難しいほど 1/4 も使う
     let metric = [1.1, quarter, 0.55, quarter];
     let score: Vec<f32> = x
         .iter()
         .enumerate()
-        .map(|(i, x)| {
-            let onset = 0.9 * x[0] + 0.7 * x[1] + x[2] + 0.5 * x[3];
-            onset + metric[g.quarter(i)] + if g.pos[i] == 0 { 0.3 } else { 0.0 } + 0.8 * x[5]
-        })
+        .map(|(i, x)| onset(x) + metric[g.quarter(i)] + if g.pos[i] == 0 { 0.3 } else { 0.0 } + 0.8 * x[5])
         .collect();
-    let chosen = pick(&masked(&score, active), count, min_gap_ticks(g, stars), 8 * g.div);
+    let chosen = pick(&masked(&score, active), count, gap, 8 * g.div);
     let mut out: Vec<u8> = chosen.iter().map(|c| if *c { CIRCLE } else { NONE }).collect();
     // 間が 1/2 拍以上あき、音が伸びている所はスライダーでつなぐ
     let idx: Vec<usize> = (0..chosen.len()).filter(|&i| chosen[i]).collect();

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mapforge::ai::{self, Device};
+use mapforge::ai::{self, Device, Ruleset};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
 use mapforge::project::{Maker, Project};
 use mapforge::roman::romanize;
@@ -40,9 +40,16 @@ enum Cmd {
         name: Option<String>,
     },
     /// AIを使えるようにする（約 0.9GB をダウンロード）
-    AiSetup,
+    AiSetup {
+        /// osu!mania 用のAI
+        #[arg(long)]
+        mania: bool,
+    },
     /// AIがこのPCで正しく動くかと、その速さを確かめる
     AiTest {
+        /// osu!mania 用のAI
+        #[arg(long)]
+        mania: bool,
         #[command(flatten)]
         on: Where,
     },
@@ -98,8 +105,15 @@ struct Make {
     /// 目標の★。省略すると Easy〜Extra の5つ
     #[arg(long, num_args = 1..)]
     stars: Vec<f64>,
-    #[arg(long, value_enum, default_value = "style")]
-    engine: How,
+    /// 作り方。省略すると style（osu!mania では rule）
+    #[arg(long, value_enum)]
+    engine: Option<How>,
+    /// osu!mania の譜面を、この鍵数で作る（4〜10）
+    #[arg(long, value_parser = clap::value_parser!(u8).range(4..=10))]
+    keys: Option<u8>,
+    /// osu!mania の長押しの割合（0〜1）
+    #[arg(long, requires = "keys")]
+    holds: Option<f64>,
     /// 手本の名前か .npz のパス
     #[arg(long, default_value = "default")]
     style: String,
@@ -161,20 +175,29 @@ fn make(a: Make) -> Result<()> {
         t.segments.len(),
         p.song.div
     );
-    let engine = match a.engine {
+    anyhow::ensure!(a.holds.is_none_or(|h| (0.0..=1.0).contains(&h)), "--holds は 0〜1 で指定してください");
+    let engine = match a.engine.unwrap_or(if a.keys.is_some() { How::Rule } else { How::Style }) {
         How::Rule => Engine::Rule,
         How::Style => Engine::Style,
         How::Ai => Engine::Ai,
     };
     let mut style = None;
-    if engine == Engine::Style {
+    if engine == Engine::Style && a.keys.is_none() {
         style = paths::find_style(&a.style)?.map(|f| Style::load(&f)).transpose()?.map(Arc::new);
         if style.is_none() {
             println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
         }
     }
-    let opt =
-        Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
+    let opt = Options {
+        engine,
+        style,
+        seed: a.seed,
+        density: a.density,
+        slider: a.holds,
+        keys: a.keys,
+        careful: a.careful,
+        ..Default::default()
+    };
     let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
@@ -204,6 +227,10 @@ fn make(a: Make) -> Result<()> {
     std::fs::write(&to, bytes)?;
     println!("完成: {}", to.display());
     Ok(())
+}
+
+fn ruleset(mania: bool) -> Ruleset {
+    if mania { Ruleset::Mania } else { Ruleset::Std }
 }
 
 fn read(f: &Path) -> Result<Vec<u8>> {
@@ -260,10 +287,12 @@ fn main() {
                 Ok(())
             }
             Some(Cmd::Video { osz, version, skin, out }) => video(osz, version, skin, out),
-            Some(Cmd::AiSetup) => ai::setup::setup(&Default::default(), &say),
-            Some(Cmd::AiTest { on }) => {
-                anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");
-                let mut m = ai::Model::open(&ai::setup::dir(), on.device(), &say)?;
+            Some(Cmd::AiSetup { mania }) => ai::setup::setup(ruleset(mania), &Default::default(), &say),
+            Some(Cmd::AiTest { mania, on }) => {
+                let rules = ruleset(mania);
+                let flag = if mania { " --mania" } else { "" };
+                anyhow::ensure!(ai::setup::ready(rules), "先に mapforge ai-setup{flag} を実行してください");
+                let mut m = ai::Model::open(rules, on.device(), &say)?;
                 let off = m.self_test(usize::MAX)?;
                 println!("計算は正しいです（正解とのずれ {off:.2}、1 まで許容）");
                 let speed = m.speed()?;

@@ -19,10 +19,10 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ai::{self, Device};
+use crate::ai::{self, Device, Ruleset};
 use crate::check;
 use crate::generate::{Engine, Hints, Options};
-use crate::osufile::{Kind, curve_path, safe_name};
+use crate::osufile::{KEYS, Kind, curve_path, safe_name};
 use crate::paths;
 use crate::project::{Maker, Project};
 use crate::roman::romanize;
@@ -254,7 +254,8 @@ async fn status(State(app): Shared) -> Json<Value> {
         Device::Cpu => None,
     };
     Json(json!({
-        "ai": ai::setup::ready(),
+        "ai": ai::setup::ready(Ruleset::Std),
+        "ai_mania": ai::setup::ready(Ruleset::Mania),
         "gpu": gpu.map(|g| &g.name),
         "styles": style_names(),
         "video": video::ready(),
@@ -268,8 +269,14 @@ async fn stop(State(app): Shared) -> Json<Value> {
     Json(json!({}))
 }
 
-async fn ai_setup(State(app): Shared) -> Reply {
-    app.start(|maker, tell| ai::setup::setup(&maker.stop, tell).map(|_| json!({})))
+#[derive(Deserialize)]
+struct AiForm {
+    mania: bool,
+}
+
+async fn ai_setup(State(app): Shared, Json(q): Json<AiForm>) -> Reply {
+    let rules = if q.mania { Ruleset::Mania } else { Ruleset::Std };
+    app.start(move |maker, tell| ai::setup::setup(rules, &maker.stop, tell).map(|_| json!({})))
 }
 
 async fn job(State(app): Shared, Url(id): Url<String>) -> Reply {
@@ -422,14 +429,18 @@ fn map_json(e: &Entry) -> Result<Value> {
                 d["eh"] = json!(o.edge_sounds);
             }
             Kind::Spinner => d["spin"] = true.into(),
+            Kind::Hold => d["hold"] = true.into(),
             Kind::Circle => {}
+        }
+        if let Some(k) = b.keys() {
+            d["c"] = o.column(k).into();
         }
         d
     };
     Ok(json!({
         "id": e.id, "how": match e.opt.engine { Engine::Rule => "ルール", Engine::Style => "手本", Engine::Ai => "AI" },
         "name": b.version, "stars": round(m.stars, 2), "target": m.target, "pp": check::max_pp(b)?.round(),
-        "ar": b.ar, "od": b.od, "cs": b.cs, "issues": m.issues, "borrowed": round(m.borrowed, 2),
+        "ar": b.ar, "od": b.od, "cs": b.cs, "keys": b.keys(), "issues": m.issues, "borrowed": round(m.borrowed, 2),
         "objects": b.objects.iter().map(object).collect::<Vec<_>>(),
     }))
 }
@@ -481,6 +492,9 @@ struct MakeForm {
     #[serde(default)]
     style: String,
     density: Option<f64>,
+    /// osu!mania の鍵数と、長押しの割合
+    keys: Option<u8>,
+    holds: Option<f64>,
     #[serde(default)]
     careful: bool,
     /// いまある譜面を、新しいものと入れ替える
@@ -577,11 +591,25 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
     }
     stars.sort_by(f64::total_cmp);
     let density = within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?;
+    if q.keys.is_some_and(|k| !KEYS.contains(&k)) {
+        return Err(anyhow!("鍵数は {}〜{} で選んでください", KEYS.start(), KEYS.end()).into());
+    }
+    let holds =
+        q.holds.filter(|_| q.keys.is_some()).map(|h| within(h, 0.0, 1.0, "長押しの量")).transpose()?;
     app.start(move |maker, tell| {
         let name = if engine == Engine::Style { q.style } else { String::new() };
         let style = if engine == Engine::Style { load_style(&name)? } else { None };
         let seed = fastrand::u64(..1 << 40);
-        let opt = Options { engine, style, seed, density, careful: q.careful, ..Default::default() };
+        let opt = Options {
+            engine,
+            style,
+            seed,
+            density,
+            slider: holds,
+            keys: q.keys,
+            careful: q.careful,
+            ..Default::default()
+        };
         // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
         let p = s.project.read().unwrap().clone();
         let (mut added, mut trouble) = (vec![], None);
@@ -609,7 +637,8 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
             }
             added.push(id);
             maps.push(Entry { id, made, opt: Options { style: None, ..opt.clone() }, style: name.clone() });
-            maps.sort_by(|a, b| a.made.stars.total_cmp(&b.made.stars));
+            let key = |m: &Entry| m.opt.keys.unwrap_or(0);
+            maps.sort_by(|a, b| key(a).cmp(&key(b)).then(a.made.stars.total_cmp(&b.made.stars)));
             // 何分もかけたものを失わないよう、1つできるたびに残す
             trouble = s.save(&maps).err().map(|e| format!("{e:#}"));
         }
@@ -674,6 +703,7 @@ async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> R
         let (name, version, osz) = {
             let maps = s.maps.lock().unwrap();
             let m = maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?;
+            ensure!(m.opt.keys.is_none(), video::STD_ONLY);
             let (name, osz) = s.project.read().unwrap().package([&m.made])?;
             (name, m.made.beatmap.version.clone(), osz)
         };

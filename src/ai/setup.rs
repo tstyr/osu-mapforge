@@ -12,6 +12,7 @@ use half::f16;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::tokens::Ruleset;
 use crate::paths::home;
 
 pub const RUNTIME: &str = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" };
@@ -22,10 +23,15 @@ const WHEEL: Remote = Remote {
     size: 25_111_930,
     sha256: "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614",
 };
-const WEIGHTS: Remote = Remote {
+const STD_WEIGHTS: Remote = Remote {
     url: "https://huggingface.co/OliBomby/Mapperatorinator-v32/resolve/74f22583400d259bf424819e11027c17933efe54/gamemode=0/model.safetensors",
     size: 865_544_236,
     sha256: "dc60cf15609a1e93bf2280b360f00ba30b833c8e95d088db21babe44e1c4d6e9",
+};
+const MANIA_WEIGHTS: Remote = Remote {
+    url: "https://huggingface.co/OliBomby/Mapperatorinator-v32/resolve/74f22583400d259bf424819e11027c17933efe54/gamemode=3/model.safetensors",
+    size: 865_900_700,
+    sha256: "3d5d1c2a01ad462bcc99bafaaf44174bc47be099724574b17cd68016be5a863f",
 };
 const FROM_WHEEL: [(&str, &str); 4] = [
     ("onnxruntime/capi/onnxruntime.dll", "onnxruntime.dll"),
@@ -33,11 +39,34 @@ const FROM_WHEEL: [(&str, &str); 4] = [
     ("onnxruntime/LICENSE", "LICENSE.onnxruntime.txt"),
     ("onnxruntime/ThirdPartyNotices.txt", "ThirdPartyNotices.onnxruntime.txt"),
 ];
-const GRAPHS: [(&str, &[u8]); 2] = [
-    ("encoder.onnx", include_bytes!("../../assets/ai/encoder.onnx")),
-    ("decoder.onnx", include_bytes!("../../assets/ai/decoder.onnx")),
-];
-const RECIPE: &str = include_str!("../../assets/ai/weights.json");
+/// 1つのモデルを作る材料
+struct Parts {
+    weights: Remote,
+    graphs: [(&'static str, &'static [u8]); 2],
+    /// 重みの詰め直し方
+    recipe: &'static str,
+}
+const ENCODER: &[u8] = include_bytes!("../../assets/ai/encoder.onnx");
+static STD: Parts = Parts {
+    weights: STD_WEIGHTS,
+    graphs: [("encoder.onnx", ENCODER), ("decoder.onnx", include_bytes!("../../assets/ai/decoder.onnx"))],
+    recipe: include_str!("../../assets/ai/weights.json"),
+};
+static MANIA: Parts = Parts {
+    weights: MANIA_WEIGHTS,
+    graphs: [
+        ("encoder.onnx", ENCODER),
+        ("decoder.onnx", include_bytes!("../../assets/ai/mania/decoder.onnx")),
+    ],
+    recipe: include_str!("../../assets/ai/mania/weights.json"),
+};
+
+fn parts(rules: Ruleset) -> &'static Parts {
+    match rules {
+        Ruleset::Std => &STD,
+        Ruleset::Mania => &MANIA,
+    }
+}
 
 pub(crate) struct Remote {
     pub(crate) url: &'static str,
@@ -67,22 +96,33 @@ struct Piece {
     kind: String,
 }
 
+/// 実行環境を置く所
 pub fn dir() -> PathBuf {
     home().join("ai")
 }
 
+/// モデルを置く所
+pub fn model_dir(rules: Ruleset) -> PathBuf {
+    match rules {
+        Ruleset::Std => dir(),
+        Ruleset::Mania => dir().join("mania"),
+    }
+}
+
 /// 中身の版。どれかが変わったら入れ直しになる。
-fn stamp() -> String {
+fn stamp(rules: Ruleset) -> String {
     let mut h = Sha256::new();
-    GRAPHS.iter().for_each(|g| h.update(g.1));
-    h.update(RECIPE);
+    parts(rules).graphs.iter().for_each(|g| h.update(g.1));
+    h.update(parts(rules).recipe);
     h.update(WHEEL.sha256);
     hex(&h.finalize())
 }
 
-pub fn ready() -> bool {
-    static STAMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(stamp);
-    fs::read_to_string(dir().join("ready")).is_ok_and(|s| s == *STAMP)
+pub fn ready(rules: Ruleset) -> bool {
+    use std::sync::LazyLock;
+    static STAMPS: LazyLock<[String; 2]> = LazyLock::new(|| [Ruleset::Std, Ruleset::Mania].map(stamp));
+    let want = &STAMPS[(rules == Ruleset::Mania) as usize];
+    fs::read_to_string(model_dir(rules).join("ready")).is_ok_and(|s| s == *want)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -95,8 +135,8 @@ fn go_on(stop: &AtomicBool) -> Result<()> {
 }
 
 /// 途中で止めても、もう一度呼べば続きから進む。
-pub fn setup(stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
-    if ready() {
+pub fn setup(rules: Ruleset, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
+    if ready(rules) {
         log("AIはもう使えます");
         return Ok(());
     }
@@ -123,15 +163,17 @@ pub fn setup(stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
         fs::write(&from, WHEEL.sha256)?;
         fs::remove_file(&wheel)?;
     }
-    for (name, bytes) in GRAPHS {
+    let (dir, parts) = (model_dir(rules), parts(rules));
+    fs::create_dir_all(&dir)?;
+    for (name, bytes) in parts.graphs {
         fs::write(dir.join(name), bytes)?;
     }
-    let targets: HashMap<String, Target> = serde_json::from_str(RECIPE)?;
+    let targets: HashMap<String, Target> = serde_json::from_str(parts.recipe)?;
     let good = |name: &str, t: &Target| hash(&dir.join(name)).is_ok_and(|h| h == t.sha256);
     let missing: Vec<_> = targets.iter().filter(|(n, t)| !good(n, t)).collect();
     if !missing.is_empty() {
         let raw = dir.join("model.safetensors");
-        download(&WEIGHTS, &raw, "モデル", stop, log)?;
+        download(&parts.weights, &raw, "モデル", stop, log)?;
         log("モデルを変換しています");
         for (name, t) in missing {
             go_on(stop)?;
@@ -140,7 +182,7 @@ pub fn setup(stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
         }
         fs::remove_file(&raw)?;
     }
-    fs::write(dir.join("ready"), stamp())?;
+    fs::write(dir.join("ready"), stamp(rules))?;
     log("AIの準備ができました");
     Ok(())
 }
@@ -405,7 +447,8 @@ mod tests {
         let Some(raw) = std::env::var_os("MAPFORGE_WEIGHTS") else {
             return;
         };
-        let targets: HashMap<String, Target> = serde_json::from_str(RECIPE).unwrap();
+        let rules = if raw.to_string_lossy().contains("gamemode=3") { Ruleset::Mania } else { Ruleset::Std };
+        let targets: HashMap<String, Target> = serde_json::from_str(parts(rules).recipe).unwrap();
         for (name, t) in &targets {
             let to = std::env::temp_dir().join(format!("mapforge-{}-{name}", std::process::id()));
             convert(Path::new(&raw), &to, t).unwrap();

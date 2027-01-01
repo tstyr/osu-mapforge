@@ -85,6 +85,9 @@ pub fn setup(stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
 }
 
 /// .osz の中の難易度名。
+/// danser は osu!standard しか描けない
+pub const STD_ONLY: &str = "動画にできるのは osu!standard の譜面だけです";
+
 pub fn versions(osz: &[u8]) -> Result<Vec<String>> {
     Ok(maps(osz)?.iter().filter_map(|m| version_of(m)).collect())
 }
@@ -163,7 +166,9 @@ pub fn render(
     // 元の名前は長すぎたり記号だらけだったりするので、使わない
     fs::write(set.join("map.osu"), &map)?;
     let md5 = format!("{:x}", Md5::digest(&map));
-    let image = crate::osufile::parse(&String::from_utf8_lossy(&map)).background;
+    let parsed = crate::osufile::parse(&String::from_utf8_lossy(&map));
+    ensure!(parsed.mode == 0, STD_ONLY);
+    let image = parsed.background;
     let bare = image.is_empty() || image.contains("..") || !set.join(image).is_file();
 
     if let Some(s) = skin {

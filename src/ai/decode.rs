@@ -122,7 +122,7 @@ pub fn sample(logits: &[f32], top_p: f32, rng: &mut fastrand::Rng) -> i64 {
 }
 
 /// 赤線 → 拍の列（モデルに見せる文脈）。reds は (ms, 1拍ms, 何拍子)。
-pub fn timing_track(reds: &[(f64, f64, i32)], song_length: f64) -> Track {
+pub fn timing_track(v: &Vocab, reds: &[(f64, f64, i32)], song_length: f64) -> Track {
     let mut t = Track::default();
     for (i, &(start, beat, meter)) in reds.iter().enumerate() {
         let end = reds.get(i + 1).map_or(song_length, |n| n.0 - 10.0);
@@ -137,7 +137,7 @@ pub fn timing_track(reds: &[(f64, f64, i32)], song_length: f64) -> Track {
                 _ => Kind::Beat,
             };
             t.push(Event::time(time), time);
-            t.push(Event::mark(kind), time);
+            t.push(v.mark(kind), time);
         }
     }
     t
@@ -162,7 +162,7 @@ pub fn run(
         if got.last().is_some_and(|t| TIME.contains(t) && rules.ends(*t)) {
             got.pop();
         }
-        map.events.extend(got.iter().filter_map(|t| Event::decode(*t, w.time)));
+        map.events.extend(got.iter().filter_map(|t| order.vocab().decode(*t, w.time)));
         map.fill_times((w.time + WIDTH) as f64);
         if !rules.last {
             map.cut_after(w.time as f64 + LOOKAHEAD_FROM);
@@ -199,14 +199,14 @@ mod tests {
         let mut rng = fastrand::Rng::with_seed(1);
         let rules = Rules { first: false, last: false };
         for _ in 0..200 {
-            let mut l: Vec<f32> = (0..VOCAB).map(|_| rng.f32() * 9.0).collect();
+            let mut l: Vec<f32> = (0..4069).map(|_| rng.f32() * 9.0).collect();
             l[TIME.start as usize + 3] = 30.0;
             rules.apply(&mut l, Some(TIME.start + 900), TEMPERATURE);
             let t = sample(&l, TOP_P, &mut rng);
             assert!(!(TIME.start..TIME.start + 900).contains(&t));
         }
         // 時刻が1つも残らなければ終わる
-        let mut l = vec![f32::NEG_INFINITY; VOCAB];
+        let mut l = vec![f32::NEG_INFINITY; 4069];
         l[TIME.start as usize + 3] = 5.0;
         rules.apply(&mut l, None, 1.0);
         assert_eq!(sample(&l, TOP_P, &mut rng), EOS);

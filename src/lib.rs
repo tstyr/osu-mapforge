@@ -1,4 +1,4 @@
-//! 曲から osu!standard の譜面を作る。
+//! 曲から osu!standard と osu!mania の譜面を作る。
 
 pub mod ai;
 pub mod analysis;
@@ -6,6 +6,7 @@ pub mod audio;
 pub mod background;
 pub mod check;
 pub mod generate;
+pub mod mania;
 mod math;
 pub mod npz;
 pub mod osufile;

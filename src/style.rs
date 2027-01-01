@@ -199,6 +199,7 @@ impl Style {
                 Kind::Circle => 0,
                 Kind::Slider => 1,
                 Kind::Spinner => 2,
+                Kind::Hold => continue, // standard にはない
             };
             let mut end = at;
             let (mut rel, mut curve, mut length, mut slides) = ([(0.0, 0.0); 4], 0, 0.0, 1);

@@ -11,19 +11,52 @@ pub const MAP_SOS: i64 = 5;
 pub const MAP_EOS: i64 = 6;
 /// 時刻。1つ 10ms
 pub const TIME: Range<i64> = 9..1647;
-/// 出力できる単語の数
-pub const VOCAB: usize = 4069;
 
-const GAMEMODE_STD: i64 = 4069;
-const DIFFICULTY: i64 = 4073;
-const MAPPER_UNKNOWN: i64 = 11703;
-const CS: i64 = 11704;
-const YEAR: i64 = 11726;
-const HITSOUNDED: i64 = 11797;
-const SONG_LENGTH: i64 = 11799;
-const SONG_POSITION: i64 = 11860;
-const DESCRIPTOR_UNKNOWN: i64 = 12109;
-const GLOBAL_SV: i64 = 12124;
+/// どの遊び方の譜面を作るモデルか。重みも単語の番号も別になっている。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ruleset {
+    Std,
+    Mania,
+}
+
+impl Ruleset {
+    /// keys は `Options::keys`
+    pub fn of(keys: Option<u8>) -> Self {
+        if keys.is_some() { Self::Mania } else { Self::Std }
+    }
+
+    pub fn vocab(self) -> &'static Vocab {
+        match self {
+            Self::Std => &STD,
+            Self::Mania => &MANIA,
+        }
+    }
+}
+
+/// 単語の番号の並び
+pub struct Vocab {
+    /// 出力できる単語の数。これ以降の番号は前置きだけに使う
+    pub size: usize,
+    starts: &'static [(i64, Kind)],
+}
+
+// 前置きだけに使う単語。どのモデルでも、size から数えて同じ位置にある
+const GAMEMODE: i64 = 0;
+const DIFFICULTY: i64 = 4;
+const MAPPER_UNKNOWN: i64 = 7634;
+const CS: i64 = 7635;
+const YEAR: i64 = 7657;
+const HITSOUNDED: i64 = 7728;
+const SONG_LENGTH: i64 = 7730;
+const SONG_POSITION: i64 = 7791;
+const DESCRIPTOR_UNKNOWN: i64 = 8040;
+/// standard だけにある
+const GLOBAL_SV: i64 = 8055;
+/// ここから mania だけにある。鍵数は 1 から、割合は「なし」を表す -1 から始まる
+const KEYS: i64 = 8041;
+const HOLDS: i64 = 8059;
+const HOLDS_UNKNOWN: i64 = HOLDS + 13;
+const NO_SPEED_CHANGES: i64 = 8073;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -31,6 +64,8 @@ pub enum Kind {
     Snap,
     Pos,
     PosRefine,
+    /// mania の鍵 (左から 0..)
+    Column,
     ScrollSpeed,
     NewCombo,
     Hitsound,
@@ -48,69 +83,114 @@ pub enum Kind {
     Beat,
     Measure,
     TimingPoint,
-    /// 長く続いている印。譜面には出ない
-    Sustain,
+    Hold,
+    HoldEnd,
+    /// 長押しがまだ続いている印
+    HoldSustain,
+    /// 譜面には出ないもの（長く続いている印や、ほかの遊び方の単語）
+    Unused,
 }
 
 use Kind::*;
 
-const STARTS: [(i64, Kind); 24] = [
-    (9, Time),
-    (1647, Snap),
-    (1664, Pos),
-    (2621, PosRefine),
-    (2877, ScrollSpeed),
-    (3878, NewCombo),
-    (3879, Hitsound),
-    (3952, Volume),
-    (4053, Circle),
-    (4054, Spinner),
-    (4055, SpinnerEnd),
-    (4056, SliderHead),
-    (4057, BezierAnchor),
-    (4058, PerfectAnchor),
-    (4059, CatmullAnchor),
-    (4060, RedAnchor),
-    (4061, LastAnchor),
-    (4062, SliderEnd),
-    (4063, Beat),
-    (4064, Measure),
-    (4065, TimingPoint),
-    (4066, Sustain),
-    (4067, Sustain),
-    (4068, Sustain),
-];
+static STD: Vocab = Vocab {
+    size: 4069,
+    starts: &[
+        (9, Time),
+        (1647, Snap),
+        (1664, Pos),
+        (2621, PosRefine),
+        (2877, ScrollSpeed),
+        (3878, NewCombo),
+        (3879, Hitsound),
+        (3952, Volume),
+        (4053, Circle),
+        (4054, Spinner),
+        (4055, SpinnerEnd),
+        (4056, SliderHead),
+        (4057, BezierAnchor),
+        (4058, PerfectAnchor),
+        (4059, CatmullAnchor),
+        (4060, RedAnchor),
+        (4061, LastAnchor),
+        (4062, SliderEnd),
+        (4063, Beat),
+        (4064, Measure),
+        (4065, TimingPoint),
+        (4066, Unused),
+    ],
+};
+
+static MANIA: Vocab = Vocab {
+    size: 4097,
+    starts: &[
+        (9, Time),
+        (1647, Snap),
+        (1664, Pos),
+        (2621, PosRefine),
+        (2877, Column),
+        (2895, ScrollSpeed),
+        (3896, NewCombo),
+        (3897, Hitsound),
+        (3970, Volume),
+        (4071, Circle),
+        (4072, Spinner),
+        (4073, SpinnerEnd),
+        (4074, SliderHead),
+        (4075, BezierAnchor),
+        (4076, PerfectAnchor),
+        (4077, CatmullAnchor),
+        (4078, RedAnchor),
+        (4079, LastAnchor),
+        (4080, SliderEnd),
+        (4081, Beat),
+        (4082, Measure),
+        (4083, TimingPoint),
+        (4084, Unused),
+        (4087, Hold),
+        (4088, HoldEnd),
+        (4089, Unused),
+        (4090, HoldSustain),
+        (4091, Unused),
+    ],
+};
+
+impl Vocab {
+    /// 種類の最初の番号
+    pub fn start(&self, kind: Kind) -> i64 {
+        self.starts.iter().find(|s| s.1 == kind).expect("この遊び方にはない単語").0
+    }
+
+    pub fn mark(&self, kind: Kind) -> Event {
+        Event { kind, value: 0, token: self.start(kind) }
+    }
+
+    /// 窓の開始時刻 frame からの時刻として読む。
+    pub fn decode(&self, token: i64, frame: i32) -> Option<Event> {
+        let i = self.starts.partition_point(|s| s.0 <= token).checked_sub(1)?;
+        if token >= self.size as i64 {
+            return None;
+        }
+        let (start, kind) = self.starts[i];
+        let v = (token - start) as i32;
+        // 時刻は 10ms 単位に切り捨てて学習されているので、真ん中の値に戻す
+        let value = if kind == Time { frame + v * 10 + 5 } else { v };
+        Some(Event { kind, value, token })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
     pub kind: Kind,
     /// Time は曲頭からの ms。ほかは種類ごとの番号
     pub value: i32,
-    /// Sustain の種類を戻せるように、元の番号も持つ
+    /// 番号へ戻せるように、元の番号も持つ
     token: i64,
 }
 
 impl Event {
     pub fn time(ms: i32) -> Self {
         Self { kind: Time, value: ms, token: 0 }
-    }
-
-    pub fn mark(kind: Kind) -> Self {
-        let token = STARTS.iter().find(|s| s.1 == kind).unwrap().0;
-        Self { kind, value: 0, token }
-    }
-
-    /// 窓の開始時刻 frame からの時刻として読む。
-    pub fn decode(token: i64, frame: i32) -> Option<Self> {
-        let i = STARTS.partition_point(|s| s.0 <= token).checked_sub(1)?;
-        if token >= VOCAB as i64 {
-            return None;
-        }
-        let (start, kind) = STARTS[i];
-        let v = (token - start) as i32;
-        // 時刻は 10ms 単位に切り捨てて学習されているので、真ん中の値に戻す
-        let value = if kind == Time { frame + v * 10 + 5 } else { v };
-        Some(Self { kind, value, token })
     }
 
     pub fn encode(&self, frame: i32) -> i64 {
@@ -138,6 +218,8 @@ impl Event {
                 | Beat
                 | Measure
                 | TimingPoint
+                | Hold
+                | HoldEnd
         )
     }
 
@@ -221,31 +303,66 @@ impl Track {
     }
 }
 
+/// 遊び方ごとの注文
+#[derive(Clone, Debug)]
+pub enum Game {
+    Std {
+        slider_multiplier: f64,
+        cs: f64,
+    },
+    /// holds は長押しの割合。None ならAIに任せる
+    Mania {
+        keys: u8,
+        holds: Option<f64>,
+    },
+}
+
 /// 譜面全体への注文
 #[derive(Clone, Debug)]
 pub struct Order {
     pub stars: f64,
     pub year: i64,
     pub hitsounds: bool,
-    pub slider_multiplier: f64,
-    pub cs: f64,
+    pub game: Game,
     /// ms
     pub song_length: f64,
 }
 
 impl Order {
-    fn tokens(&self) -> [i64; 9] {
-        [
-            GAMEMODE_STD,
+    pub fn vocab(&self) -> &'static Vocab {
+        match self.game {
+            Game::Std { .. } => &STD,
+            Game::Mania { .. } => &MANIA,
+        }
+    }
+
+    fn tokens(&self) -> Vec<i64> {
+        let mut v = vec![
+            GAMEMODE + if matches!(self.game, Game::Std { .. }) { 0 } else { 3 },
             DIFFICULTY + (self.stars * 2.0).clamp(0.0, 23.0) as i64,
             MAPPER_UNKNOWN,
             YEAR + self.year - 2007,
             HITSOUNDED + self.hitsounds as i64,
             SONG_LENGTH + (self.song_length / 10_000.0).clamp(0.0, 60.0) as i64,
-            GLOBAL_SV + (self.slider_multiplier.clamp(0.4, 3.6) * 100.0).round_ties_even() as i64 - 40,
-            CS + (self.cs * 2.0).clamp(0.0, 20.0) as i64,
-            DESCRIPTOR_UNKNOWN,
-        ]
+        ];
+        match self.game {
+            Game::Std { slider_multiplier, cs } => v.extend([
+                GLOBAL_SV + (slider_multiplier.clamp(0.4, 3.6) * 100.0).round_ties_even() as i64 - 40,
+                CS + (cs * 2.0).clamp(0.0, 20.0) as i64,
+            ]),
+            Game::Mania { keys, holds } => {
+                let share = |r: f64| match r {
+                    _ if r <= 0.0 => 0,
+                    _ if r >= 1.0 => 12,
+                    _ => 1 + (r * 10.0).round_ties_even() as i64,
+                };
+                let holds = holds.map_or(HOLDS_UNKNOWN, |r| HOLDS + share(r));
+                v.extend([KEYS + keys as i64 - 1, holds, NO_SPEED_CHANGES]);
+            }
+        }
+        v.push(DESCRIPTOR_UNKNOWN);
+        v.iter_mut().for_each(|t| *t += self.vocab().size as i64);
+        v
     }
 
     /// frame から始まる窓を作らせるための前置き。limit 未満に収まるよう、長すぎる文脈は後ろを残して削る。
@@ -264,9 +381,9 @@ impl Order {
         let mut max = usize::MAX;
         loop {
             let tail = |v: &[i64]| v[v.len().saturating_sub(max)..].to_vec();
-            let mut p = self.tokens().to_vec();
-            p.push(speed.map_or(2877 + 100, |(e, _)| e.token));
-            p.extend([SONG_POSITION + 1 + place, SOS, TIMING_SOS]);
+            let mut p = self.tokens();
+            p.push(speed.map_or(self.vocab().start(ScrollSpeed) + 100, |(e, _)| e.token));
+            p.extend([self.vocab().size as i64 + SONG_POSITION + 1 + place, SOS, TIMING_SOS]);
             p.extend(tail(&timing));
             p.extend([TIMING_EOS, MAP_SOS]);
             p.extend(tail(&map));
@@ -284,10 +401,12 @@ mod tests {
 
     #[test]
     fn tokens_survive_the_trip() {
-        for t in 9..VOCAB as i64 {
-            assert_eq!(Event::decode(t, 1637).unwrap().encode(1637), t);
+        for v in [&STD, &MANIA] {
+            for t in 9..v.size as i64 {
+                assert_eq!(v.decode(t, 1637).unwrap().encode(1637), t);
+            }
+            assert!(v.decode(2, 0).is_none() && v.decode(v.size as i64, 0).is_none());
         }
-        assert!(Event::decode(2, 0).is_none() && Event::decode(4069, 0).is_none());
     }
 
     #[test]
@@ -297,7 +416,7 @@ mod tests {
         for (k, v) in
             [(Time, 100), (SliderHead, 0), (BezierAnchor, 0), (BezierAnchor, 0), (Time, 400), (LastAnchor, 0)]
         {
-            t.events.push(if k == Time { Event::time(v) } else { Event::mark(k) });
+            t.events.push(if k == Time { Event::time(v) } else { STD.mark(k) });
         }
         t.fill_times(1000.0);
         assert_eq!(t.times, [100, 100, 200, 300, 400, 400]);

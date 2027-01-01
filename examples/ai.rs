@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
-use mapforge::ai::{self, Device, Model, decode, mel::Mel, setup};
+use mapforge::ai::{self, Device, Model, Ruleset, decode, mel::Mel, setup};
 use mapforge::generate::{Hints, Options, Song};
 use mapforge::npz::Npz;
 
@@ -12,13 +12,13 @@ fn main() -> Result<()> {
     let device = if a.iter().any(|x| x == "cpu") { Device::Cpu } else { Device::Auto };
     let log = |s: &str| eprintln!("{s}");
     match a[0].as_str() {
-        "setup" => setup::setup(&Default::default(), &log),
+        "setup" => setup::setup(Ruleset::Std, &Default::default(), &log),
         "parity" => parity(device, a.iter().filter_map(|x| x.parse().ok()).next().unwrap_or(3)),
         "make" => {
             let (song, audio) = Song::load(Path::new(&a[1]), Hints::default())?;
             let x = ai::listen_track(&audio);
             let t = Instant::now();
-            let mut m = Model::open(&setup::dir(), device, &log)?;
+            let mut m = Model::open(Ruleset::Std, device, &log)?;
             log(&format!("起動 {:.1}秒", t.elapsed().as_secs_f32()));
             for s in a[2].split(',') {
                 let t = Instant::now();
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
         }
         // trial 曲,曲,… 指示,指示,…: 盛り上がる所だけを作り、指示と実際の★の関係を見る
         "trial" => {
-            let mut m = Model::open(&setup::dir(), device, &log)?;
+            let mut m = Model::open(Ruleset::Std, device, &log)?;
             for f in a[1].split(',') {
                 let (song, audio) = Song::load(Path::new(f), Hints::default())?;
                 let x = ai::listen_track(&audio);
@@ -114,7 +114,7 @@ fn parity(device: Device, windows: usize) -> Result<()> {
         t.elapsed().as_secs_f32() * 1000.0
     );
     let t = Instant::now();
-    let mut m = Model::open(&setup::dir(), device, &|s| println!("{s}"))?;
+    let mut m = Model::open(Ruleset::Std, device, &|s| println!("{s}"))?;
     println!("起動 {:.1}秒", t.elapsed().as_secs_f32());
     for w in 0..windows {
         let prompt = z.take(&format!("prompt{w}"))?.i64();

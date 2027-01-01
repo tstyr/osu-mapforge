@@ -62,7 +62,7 @@ summary { cursor: pointer; color: var(--soft); font-size: 13px; white-space: now
 .latin input { background: #fff; border: 1.5px solid var(--line); border-radius: 8px; padding: 5px 8px; min-width: 0; }
 .back img { width: 96px; height: 54px; object-fit: cover; border-radius: 6px; background: var(--ink); }
 .back .hint { margin: 0 6px 0 0; }
-fieldset { border: 0; border-top: 2px solid var(--ink); margin: 0 0 8px; padding: 4px 0 0; }
+fieldset { min-width: 0; border: 0; border-top: 2px solid var(--ink); margin: 0 0 8px; padding: 4px 0 0; }
 fieldset:disabled { opacity: .45; }
 legend { padding: 0 10px 0 0; font-weight: 700; font-size: 15px; }
 .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
@@ -77,8 +77,17 @@ button:disabled { cursor: default; opacity: .5; }
 .check { display: flex; gap: 6px; align-items: center; margin-right: 10px; }
 .check input, .engines input { accent-color: var(--ink); }
 .hint { color: var(--soft); margin: 4px 0 0; font-size: 13px; }
-.grow { flex: 1; display: flex; align-items: center; gap: 8px; }
+.grow { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .grow select { flex: 1; min-width: 0; }
+.games { min-height: 36px; }
+.switch { display: flex; background: var(--line); border-radius: 99px; padding: 3px; }
+.switch label { cursor: pointer; }
+.switch input { position: absolute; opacity: 0; }
+.switch span { display: block; padding: 4px 14px; border-radius: 99px; }
+.switch :checked + span { background: var(--ink); color: #fff; font-weight: 700; }
+.switch :focus-visible + span { outline: 3px solid #5b4be0; outline-offset: 2px; }
+#keysRow { margin-left: 8px; }
+#holdsRow { grid-template-columns: auto 1fr 64px; }
 .engines label { display: grid; grid-template-columns: 20px 62px 1fr; align-items: baseline; padding: 5px 6px; margin: 0 -6px; border-radius: 8px; cursor: pointer; }
 .engines label:has(:checked) { background: #fff; }
 .engines label:has(:disabled) { cursor: default; color: var(--soft); }
@@ -106,7 +115,7 @@ input[type="range"] { accent-color: var(--ink); min-width: 0; }
 .info { flex: 1; color: var(--soft); min-width: 120px; }
 .get { border: 0; background: var(--ink); color: #fff; padding: 6px 16px; border-radius: 99px; font-weight: 700; text-decoration: none; }
 #redo { background: var(--sun); border-color: var(--ink); font-weight: 700; }
-.lanes { display: grid; grid-template-columns: 208px minmax(0, 1fr); background: var(--sheet); border-radius: 12px; overflow: hidden; }
+.lanes { display: grid; grid-template-columns: 236px minmax(0, 1fr); background: var(--sheet); border-radius: 12px; overflow: hidden; }
 .names { padding-top: 52px; }
 .names div { display: flex; height: 26px; }
 .names button { border: 0; border-radius: 0; background: none; padding: 0 9px; }

@@ -1,5 +1,6 @@
 //! モデルが書いた出来事の列 → 譜面。
 
+use super::mania;
 use super::tokens::{Event, Kind};
 use crate::osufile::{self, Beatmap, HitObject, P, TimingPoint, control_path, dist, fit_inside};
 
@@ -14,6 +15,7 @@ struct Group {
     kind: Kind,
     time: Option<i32>,
     at: P,
+    column: Option<i32>,
     new_combo: bool,
     /// (効果音, 通常音, 追加音)
     sounds: Vec<(i32, i32, i32)>,
@@ -26,6 +28,7 @@ fn groups(events: &[Event], reds: &[TimingPoint]) -> Vec<Group> {
         kind: Kind::Circle,
         time: None,
         at: (f64::NAN, 0.0),
+        column: None,
         new_combo: false,
         sounds: vec![],
         volumes: vec![],
@@ -51,6 +54,7 @@ fn groups(events: &[Event], reds: &[TimingPoint]) -> Vec<Group> {
                     ((e.value / COLUMNS - 8) * CELL + dy) as f64,
                 );
             }
+            Kind::Column => g.column = Some(e.value),
             Kind::NewCombo => g.new_combo = true,
             Kind::Hitsound => {
                 let v = e.value;
@@ -104,6 +108,8 @@ fn resnap(time: i32, reds: &[TimingPoint], divisor: i32) -> i32 {
     let k = reds.partition_point(|p| p.time <= time as f64).saturating_sub(1);
     let start = reds[k].time.round_ties_even();
     let end = reds.get(k + 1).map_or(f64::INFINITY, |n| n.time.round_ties_even());
+    // 最初の赤線より前も、同じ拍が続いているとみなす
+    let start = if k == 0 { f64::MIN } else { start };
     let inside = |t: i32, lo: f64, hi: f64| t as f64 >= lo && t as f64 <= hi;
     let mut all: Vec<i32> =
         fine(&reds[k]).into_iter().filter(|t| inside(*t, start - MARGIN, end + MARGIN)).collect();
@@ -131,6 +137,12 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
     for (a, b) in kiai {
         let ms = |t: &f64| (t * 1000.0).round() as i32;
         changes.extend([(ms(a), Change::Kiai(true)), (ms(b), Change::Kiai(false))]);
+    }
+    if let Some(keys) = bm.keys() {
+        bm.objects = notes(events, &bm.timing, keys);
+        mania::tidy(&mut bm);
+        add_green_lines(&mut bm, changes);
+        return bm;
     }
     let (mut spinner, mut slider): (Option<Group>, Option<Group>) = (None, None);
     let mut anchors: Vec<(char, P)> = vec![];
@@ -204,6 +216,33 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
         }
     }
     bm
+}
+
+/// mania のノーツ。終わりの書かれていない長押しは捨てる。
+fn notes(events: &[Event], reds: &[TimingPoint], keys: i32) -> Vec<HitObject> {
+    let mut open: Vec<Option<HitObject>> = vec![None; keys as usize];
+    let mut out = vec![];
+    for g in groups(events, reds) {
+        let (Some(time), Some(c)) = (g.time, g.column.filter(|c| *c < keys)) else {
+            continue;
+        };
+        let mut o = HitObject::circle(time, osufile::column_x(c, keys), 192);
+        if let Some(s) = g.sounds.first() {
+            (o.hitsound, o.sample) = (s.0, (s.1, s.2));
+        }
+        o.volume = g.volumes.first().copied().unwrap_or(0);
+        match g.kind {
+            Kind::Circle => out.push(o),
+            Kind::Hold => open[c as usize] = Some(o),
+            Kind::HoldEnd => out.extend(open[c as usize].take().map(|o| HitObject {
+                kind: osufile::Kind::Hold,
+                end_time: time,
+                ..o
+            })),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn finish_slider(
@@ -318,6 +357,7 @@ fn add_green_lines(bm: &mut Beatmap, mut changes: Vec<(i32, Change)>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tokens::Ruleset;
     use super::*;
 
     fn red(time: f64, beat: f64) -> TimingPoint {
@@ -331,6 +371,7 @@ mod tests {
         assert_eq!(resnap(290, &reds, 4), 200); // 300 は 1/2 の位置なので 1/4 では選ばない
         assert_eq!(resnap(1070, &reds, 4), 1075);
         assert_eq!(resnap(1310, &reds, 1), 1300);
+        assert_eq!(resnap(-280, &reds, 1), -300);
     }
 
     #[test]
@@ -344,14 +385,14 @@ mod tests {
     fn slider_from_events() {
         let shell = Beatmap { timing: vec![red(0.0, 400.0)], slider_multiplier: 1.0, ..Default::default() };
         let t = Event::time;
-        let m = Event::mark;
-        let pos =
-            |x: i32, y: i32| Event::decode(1664 + ((y + 256) / 32 * 33 + (x + 256) / 32) as i64, 0).unwrap();
+        let v = Ruleset::Std.vocab();
+        let m = |k| v.mark(k);
+        let pos = |x: i32, y: i32| v.decode(1664 + ((y + 256) / 32 * 33 + (x + 256) / 32) as i64, 0).unwrap();
         let ev = [
             t(400),
             pos(96, 96),
             m(Kind::NewCombo),
-            Event::decode(2877 + 200, 0).unwrap(),
+            v.decode(2877 + 200, 0).unwrap(),
             m(Kind::SliderHead),
             t(600),
             pos(192, 96),

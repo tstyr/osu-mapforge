@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#ff8caa", "#78c8ff", "#ffd76e", "#96ebaa"];
 const LEVELS = [["Easy", 1.7], ["Normal", 2.3], ["Hard", 3.4], ["Insane", 4.7], ["Extra", 5.8]];
-let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false, videoReady = false, making = false;
+let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = {}, videoReady = false, making = false;
 
 // ---- 通信 ------------------------------------------------------------------
 async function api(path, opt) {
@@ -42,6 +42,7 @@ function during(text, fn, quick) {
   });
   return tail;
 }
+const checked = (name) => document.querySelector(`[name=${name}]:checked`).value;
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
@@ -50,15 +51,19 @@ function sync() {
   for (const b of $("names").querySelectorAll(".drop-map")) b.disabled = busy;
   $("redo").disabled = busy;
   $("redo").hidden = !(sel && maps.length);
-  $("get").hidden = $("video").hidden = !maps.length || busy;
+  $("get").hidden = !maps.length || busy;
+  $("video").hidden = !maps.length || busy || !!maps[cur]?.keys; // 動画の道具が osu!mania に対応していない
   $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? "譜面を作る" : song.stale ? "今の拍で作り直す" : "追加する";
   $("app").dataset.state = song || busy ? "ready" : "empty";
   $("score").hidden = !song;
-  const eng = document.querySelector("[name=engine]:checked").value;
+  const mania = checked("game") === "mania", eng = checked("engine"), ready = aiReady[mania ? "mania" : "std"];
+  $("styleHow").hidden = mania; $("keysRow").hidden = !mania; $("holdsRow").hidden = !mania;
+  $("ruleNote").textContent = mania ? "音の強さに合わせて、鍵と同時押しを決める。数秒" : "打点と図形だけで作る。素直な配置";
+  $("aiSize").textContent = `最初の1回だけ、${mania ? "osu!mania 用に" : ""}約 0.9GB のダウンロードが必要です。`;
   $("styleRow").hidden = eng !== "style";
-  $("aiSetup").hidden = eng !== "ai" || aiReady;
+  $("aiSetup").hidden = eng !== "ai" || ready;
   $("carefulRow").hidden = eng !== "ai";
-  document.querySelector(".actions").hidden = eng === "ai" && !aiReady;
+  document.querySelector(".actions").hidden = eng === "ai" && !ready;
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
   $("stop").hidden = !making;
 }
@@ -193,10 +198,11 @@ function fit(c, g, h) {
 function drawField() {
   const [W, H] = fit(field, fx); fx.clearRect(0, 0, W, H);
   if (!song) return;
+  const m = maps[cur], t = now();
+  if (m?.keys) return drawKeys(m, t, W, H);
   const s = Math.min(W / 620, H / 480), ox = (W - 512 * s) / 2, oy = (H - 384 * s) / 2;
   fx.translate(ox, oy); fx.scale(s, s);
   fx.strokeStyle = "#3d3670"; fx.lineWidth = 1.5; fx.strokeRect(0, 0, 512, 384);
-  const m = maps[cur], t = now();
   if (!m) { fx.fillStyle = "#c9c5ec"; fx.font = "17px 'BIZ UDPGothic','Yu Gothic UI',sans-serif"; fx.textAlign = "center"; fx.fillText("難易度を選んで「譜面を作る」を押してください", 256, 196); return; }
   const pre = m.ar < 5 ? 1200 + 120 * (5 - m.ar) : 1200 - 150 * (m.ar - 5), R = 54.4 - 4.48 * m.cs;
   const a = lower(m.objects, t - 6000), z = lower(m.objects, t + pre);
@@ -224,6 +230,28 @@ function drawField() {
   fx.globalAlpha = 1;
   const p = cursor(m, t); if (p) { fx.beginPath(); fx.arc(p[0], p[1], 8, 0, 7); fx.fillStyle = "#fff"; fx.fill(); fx.strokeStyle = "#ff8caa"; fx.lineWidth = 3; fx.stroke(); }
 }
+// osu!mania: ノーツが鍵に向かって落ちてくる
+function drawKeys(m, t, W, H) {
+  const k = m.keys, w = Math.min(64, W * 0.9 / k), x0 = (W - w * k) / 2, line = H - Math.min(90, H * 0.2), pre = 620, Y = (at) => line - (at - t) / pre * line;
+  const tint = (c) => k % 2 && c === (k - 1) / 2 ? "#ffd76e" : Math.min(c, k - 1 - c) % 2 ? "#78c8ff" : "#f3f2fb";
+  fx.fillStyle = "#1b1638"; fx.fillRect(x0, 0, w * k, H);
+  fx.fillStyle = "#3d3670"; for (let c = 0; c <= k; c++) fx.fillRect(x0 + c * w - 0.75, 0, 1.5, H);
+  const down = Array(k).fill(0), h = Math.max(10, w * 0.3);
+  for (let i = lower(m.objects, t - 60000); i < m.objects.length; i++) {
+    const o = m.objects[i]; if (o.t > t + pre) break;
+    if (t >= o.t) down[o.c] = Math.max(down[o.c], t < o.e ? 1 : 1 - (t - o.e) / 140);
+    if (o.e <= t) continue;
+    const x = x0 + o.c * w + 3, y = Math.min(line, Y(o.t));
+    fx.fillStyle = tint(o.c);
+    if (o.hold) { const top = Y(o.e); fx.globalAlpha = t >= o.t ? 0.75 : 0.45; fx.fillRect(x + w * 0.1, top, w * 0.8 - 6, y - top); fx.globalAlpha = 1; }
+    fx.beginPath(); fx.roundRect(x, y - h, w - 6, h, 4); fx.fill();
+  }
+  for (let c = 0; c < k; c++) {
+    fx.fillStyle = "#37306a"; fx.beginPath(); fx.roundRect(x0 + c * w + 3, line + 8, w - 6, H - line - 18, 8); fx.fill();
+    if (down[c] > 0) { fx.globalAlpha = down[c]; fx.fillStyle = tint(c); fx.fill(); fx.globalAlpha = 1; }
+  }
+  fx.fillStyle = "#ff8caa"; fx.fillRect(x0, line, w * k, 4);
+}
 function ball(o, t) {
   let u = (t - o.t) / Math.max(1, o.e - o.t) * o.s; const k = Math.min(o.s - 1, Math.floor(u)); u -= k; if (k % 2) u = 1 - u;
   const f = Math.max(0, Math.min(1, u)) * (o.p.length - 1), i = Math.min(o.p.length - 2, Math.floor(f)), a = o.p[i], b = o.p[i + 1] || a;
@@ -249,7 +277,7 @@ function drawStrip() {
   for (let x = 0; x < W; x += 3) { const v = song.wave[Math.min(n - 1, Math.floor(x / W * n))] * 42; sx.fillRect(x, 27 - v / 2, 2, Math.max(1, v)); }
   maps.forEach((m, i) => {
     const y = 52 + i * 26; if (i === cur) { sx.fillStyle = "#26204818"; sx.fillRect(0, y, W, 26); }
-    for (const o of m.objects) { sx.fillStyle = i === cur ? "#262048" : "#8d87b8"; const x = X(o.t), w = o.p ? Math.max(1.2, X(o.e) - x) : 1.2; sx.fillRect(x, y + (o.p ? 10 : 6), w, o.p ? 6 : 14); }
+    for (const o of m.objects) { sx.fillStyle = i === cur ? "#262048" : "#8d87b8"; const x = X(o.t), long = o.p || o.hold, w = long ? Math.max(1.2, X(o.e) - x) : 1.2; sx.fillRect(x, y + (long ? 10 : 6), w, long ? 6 : 14); }
   });
   if (sel) { sx.fillStyle = "#5b4be033"; sx.fillRect(X(sel[0]), 0, X(sel[1]) - X(sel[0]), h); sx.fillStyle = "#5b4be0"; sx.fillRect(X(sel[0]) - 1, 0, 2, h); sx.fillRect(X(sel[1]) - 1, 0, 2, h); }
   sx.fillStyle = "#e8386d"; sx.fillRect(X(now()) - 1, 0, 2.5, h);
@@ -269,10 +297,10 @@ function listMaps() {
     x.className = "drop-map"; x.textContent = "×"; x.title = "この譜面を消す"; x.setAttribute("aria-label", `${m.name} を消す`); x.disabled = busy;
     x.onclick = () => { if (confirm(`${m.name} ★${m.stars.toFixed(2)} を消します。元には戻せません。`)) during("消しています", async () => setAll(await api(`/api/song/${song.id}/map/${m.id}`, { method: "DELETE" }))); };
     const s = document.createElement("span"); s.textContent = m.name; const v = document.createElement("span"); v.textContent = `★${m.stars.toFixed(2)}`;
-    b.append(s, h, v); b.onclick = () => { cur = i; listMaps(); }; row.append(b, x); return row;
+    b.append(s, h, v); b.onclick = () => { cur = i; listMaps(); sync(); }; row.append(b, x); return row;
   }));
   const m = maps[cur];
-  $("info").textContent = m ? `${m.objects.length}ノーツ、AR${m.ar}、OD${m.od}、全部300なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
+  $("info").textContent = m ? `${m.objects.length}ノーツ、${m.keys ? `長押し${Math.round(m.objects.filter((o) => o.hold).length / m.objects.length * 100)}%` : `AR${m.ar}`}、OD${m.od}、全部${m.keys ? "MAX" : "300"}なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
 }
 const mmss = (t) => `${Math.floor(t / 60000)}:${String(Math.floor(t / 1000) % 60).padStart(2, "0")}`;
 // 止まっているときは、何か変わったときだけ描く（AIの作成中に CPU と GPU を取り合わない）
@@ -319,13 +347,21 @@ $("later").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset").v
 $("flip").onclick = () => setTempo(() => ({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) }));
 $("triple").onchange = () => setTempo(manual());
 document.querySelectorAll("[name=engine]").forEach((r) => { r.onchange = sync; });
+// 手本は osu! の譜面専用。osu!mania にしている間だけルールに替え、戻したら元に戻す
+let instead = false;
+const engine = (v) => { document.querySelector(`[name=engine][value=${v}]`).checked = true; };
+document.querySelectorAll("[name=game]").forEach((r) => { r.onchange = () => {
+  if (checked("game") === "mania") { instead = checked("engine") === "style"; if (instead) engine("rule"); } else if (instead && checked("engine") === "rule") engine("style");
+  sync();
+}; });
+$("holds").oninput = (e) => { const v = +e.target.value; $("holdsOut").textContent = v < 0 ? "おまかせ" : v ? `${v}%` : "なし"; };
 // 途中でやめられる作業
 const long = (fn) => during("始めています", async () => {
   making = true; $("stop").disabled = false; sync();
   try { await fn(); } finally { making = false; }
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
-$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", {})); await status(); });
+$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { mania: checked("game") === "mania" })); await status(); });
 for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).onchange = rename;
 $("other").onclick = () => during("曲を閉じています", async () => {
   stop(); song = buffer = null; maps = []; cur = 0; sel = null;
@@ -337,7 +373,8 @@ $("backFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = 
 const setBackground = (f) => during("背景を入れています", async () => { checkSize([f]); await api(`/api/song/${song.id}/background`, { method: "POST", body: f }); setBack(true); });
 $("backClear").onclick = () => during("背景を外しています", async () => { await api(`/api/song/${song.id}/background`, { method: "DELETE" }); setBack(false); });
 const make = (replace) => long(async () => {
-  const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
+  const mania = checked("game") === "mania", holds = +$("holds").value;
+  const q = { keys: mania ? +$("keys").value : null, holds: mania && holds >= 0 ? holds / 100 : null, engine: checked("engine"), style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
   let v;
   // 失敗しても、途中までできた譜面は残っている
   try { v = await wait(await post(`/api/song/${song.id}/make`, q)); } catch (e) { setAll(await api(`/api/song/${song.id}`)); throw e; }
@@ -392,7 +429,7 @@ function setStyles(list, pick) {
 }
 async function status() {
   const s = await api("/api/status");
-  aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  aiReady = { std: s.ai, mania: s.ai_mania }; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }

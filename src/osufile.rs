@@ -1,4 +1,4 @@
-//! `.osu` / `.osz` の読み書き。osu!standard (mode 0) だけを扱う。
+//! `.osu` / `.osz` の読み書き。osu!standard (mode 0) と osu!mania (mode 3) を扱う。
 
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -42,6 +42,18 @@ pub enum Kind {
     Circle,
     Slider,
     Spinner,
+    /// osu!mania の長押し
+    Hold,
+}
+
+/// osu!mania の Mode の値
+pub const MANIA: i32 = 3;
+/// 作れる鍵数
+pub const KEYS: std::ops::RangeInclusive<u8> = 4..=10;
+
+/// 鍵 (左から 0..) の中央の x
+pub fn column_x(column: i32, keys: i32) -> i32 {
+    ((column as f64 + 0.5) * WIDTH / keys as f64) as i32
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,7 +64,7 @@ pub struct HitObject {
     pub kind: Kind,
     pub new_combo: bool,
     pub hitsound: i32,
-    /// スライダー・スピナーの終わり
+    /// スライダー・スピナー・長押しの終わり
     pub end_time: i32,
     pub curve: char,
     /// 始点を除く制御点
@@ -63,6 +75,9 @@ pub struct HitObject {
     /// 音色 (通常音, 追加音)。0 は譜面の設定どおり
     pub sample: (i32, i32),
     pub edge_samples: Vec<(i32, i32)>,
+    /// このノーツだけの音量。0 は譜面の設定どおり
+    #[serde(default)]
+    pub volume: i32,
 }
 
 impl HitObject {
@@ -82,7 +97,13 @@ impl HitObject {
             edge_sounds: vec![],
             sample: (0, 0),
             edge_samples: vec![],
+            volume: 0,
         }
+    }
+
+    /// 左から何番目の鍵か (0..)
+    pub fn column(&self, keys: i32) -> i32 {
+        ((self.x as f64 * keys as f64 / WIDTH) as i32).clamp(0, keys - 1)
     }
 
     pub fn end(&self) -> i32 {
@@ -152,6 +173,11 @@ impl Beatmap {
     fn latin(&self) -> (String, String) {
         let pick = |given: &str, full: &str| ascii(if given.trim().is_empty() { full } else { given });
         (pick(&self.title_ascii, &self.title), pick(&self.artist_ascii, &self.artist))
+    }
+
+    /// osu!mania なら鍵数
+    pub fn keys(&self) -> Option<i32> {
+        (self.mode == MANIA).then_some(self.cs as i32)
     }
 
     pub fn has_red(&self) -> bool {
@@ -267,11 +293,12 @@ fn ascii(s: &str) -> String {
 
 fn dump_object(s: &mut String, o: &HitObject) {
     let nc = if o.new_combo { 4 } else { 0 };
-    let (normal, add) = o.sample;
+    let (normal, add, vol) = (o.sample.0, o.sample.1, o.volume);
     let _ = write!(s, "{},{},{},", o.x, o.y, o.time);
     let _ = match o.kind {
-        Kind::Circle => writeln!(s, "{},{},{normal}:{add}:0:0:", 1 | nc, o.hitsound),
-        Kind::Spinner => writeln!(s, "{},{},{},{normal}:{add}:0:0:", 8 | nc, o.hitsound, o.end_time),
+        Kind::Circle => writeln!(s, "{},{},{normal}:{add}:0:{vol}:", 1 | nc, o.hitsound),
+        Kind::Spinner => writeln!(s, "{},{},{},{normal}:{add}:0:{vol}:", 8 | nc, o.hitsound, o.end_time),
+        Kind::Hold => writeln!(s, "{},{},{}:{normal}:{add}:0:{vol}:", 128 | nc, o.hitsound, o.end_time),
         Kind::Slider => {
             let _ = write!(s, "{},{},{}", 2 | nc, o.hitsound, o.curve);
             for (x, y) in &o.points {
@@ -285,7 +312,7 @@ fn dump_object(s: &mut String, o: &HitObject) {
                 .map(|(a, b)| format!("{a}:{b}"))
                 .collect();
             let (edges, sets) = (edges.join("|"), sets.join("|"));
-            writeln!(s, ",{},{},{edges},{sets},{normal}:{add}:0:0:", o.slides, num(o.length))
+            writeln!(s, ",{},{},{edges},{sets},{normal}:{add}:0:{vol}:", o.slides, num(o.length))
         }
     };
 }
@@ -403,9 +430,17 @@ fn parse_object(s: &str) -> Option<HitObject> {
         (v.next().unwrap_or(0), v.next().unwrap_or(0))
     };
     let sample = |i: usize| f.get(i).map_or((0, 0), |s| pair(s));
+    let volume = |s: &str| s.split(':').nth(3).and_then(|v| v.trim().parse().ok()).unwrap_or(0).clamp(0, 100);
     if t & 1 != 0 {
         o.sample = sample(5);
+        o.volume = f.get(5).map_or(0, |s| volume(s));
         return Some(o);
+    }
+    if t & 128 != 0 {
+        let (end, rest) = f.get(5)?.split_once(':').unwrap_or((f[5], ""));
+        (o.kind, o.end_time) = (Kind::Hold, float(end)? as i32);
+        (o.sample, o.volume) = (pair(rest), volume(rest));
+        return (o.end_time > o.time).then_some(o);
     }
     if t & 8 != 0 {
         o.kind = Kind::Spinner;
@@ -686,6 +721,33 @@ mod tests {
         assert_eq!(back.timing, m.timing);
         assert_eq!(back.title, "夜の歌 Night");
         assert!(m.dumps().contains("Title:Night\n"));
+    }
+
+    #[test]
+    fn mania_round_trip() {
+        let note = |t, c| HitObject::circle(t, column_x(c, 7), 192);
+        let hold = HitObject {
+            kind: Kind::Hold,
+            end_time: 900,
+            sample: (2, 1),
+            volume: 55,
+            hitsound: 8,
+            ..note(500, 6)
+        };
+        let m = Beatmap {
+            mode: MANIA,
+            cs: 7.0,
+            timing: vec![TimingPoint::red(0.0, 400.0, 4)],
+            objects: vec![note(100, 0), hold],
+            ..Default::default()
+        };
+        assert!(m.dumps().contains("\n475,192,500,128,8,900:2:1:0:55:\n"), "{}", m.dumps());
+        let back = parse(&m.dumps());
+        assert_eq!((back.objects.clone(), back.keys()), (m.objects, Some(7)));
+        for k in KEYS {
+            let k = k as i32;
+            assert!((0..k).all(|c| HitObject::circle(0, column_x(c, k), 192).column(k) == c), "{k}");
+        }
     }
 
     #[test]

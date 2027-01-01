@@ -14,7 +14,8 @@ use ort::value::Tensor;
 use super::decode::{MAX_TOKENS, Rules, WINDOW};
 use super::gpu::{self, Gpu};
 use super::mel::{BANDS, FRAMES, Mel};
-use super::tokens::VOCAB;
+use super::setup::{dir, model_dir};
+use super::tokens::Ruleset;
 
 const LAYERS: usize = 12;
 /// GPU で使う大きさの段階: (一度に読む前置きの長さ, 覚えておける単語の数)。
@@ -23,11 +24,25 @@ const LAYERS: usize = 12;
 const SIZES: [(usize, usize); 3] = [(512, 640), (1024, 1280), (MAX_TOKENS, MAX_TOKENS)];
 
 /// 各段階を使う長さと、`Model::probe` の正しい答え（CPU で計算）
-const PROBES: [(usize, [f32; 10]); SIZES.len()] = [
+type Probes = [(usize, [f32; 10]); SIZES.len()];
+const STD_PROBES: Probes = [
     (100, [-2.96, 2.25, 3.60, 1.58, 3.12, -2.40, 0.68, 2.13, 1.47, 2.14]),
     (900, [-3.16, 2.81, 2.95, 3.64, 2.20, -3.38, 2.87, 2.19, 3.67, 3.84]),
     (1500, [-2.63, 1.97, 4.19, 3.07, 3.71, -1.79, -0.96, 2.91, 2.83, 4.10]),
 ];
+
+const MANIA_PROBES: Probes = [
+    (100, [-1.68, -0.21, 0.42, -0.23, -2.43, -0.42, -1.11, 0.32, -0.65, -1.98]),
+    (900, [-0.34, -1.37, -0.16, -1.14, 2.93, -1.11, -0.37, -0.06, -0.32, 2.43]),
+    (1500, [-0.61, -1.59, -0.30, -1.71, 1.49, 1.23, -0.97, -0.37, -2.53, -0.17]),
+];
+
+fn probes(rules: Ruleset) -> &'static Probes {
+    match rules {
+        Ruleset::Std => &STD_PROBES,
+        Ruleset::Mania => &MANIA_PROBES,
+    }
+}
 
 /// どこで動かすか
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -42,25 +57,25 @@ static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 
 /// Windows 付属の DirectML.dll は古い。先に自分の方を読み込んでおくと、そちらが使われる。
 /// ONNX Runtime より前でないと効かないので、CPU で動かすときも読む（失敗しても CPU には影響しない）。
-fn load_directml(dir: &Path) -> Result<(), String> {
+fn load_directml() -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::System::LibraryLoader::LoadLibraryW;
-        let dll = std::path::absolute(dir.join("DirectML.dll")).map_err(|e| e.to_string())?;
+        let dll = std::path::absolute(dir().join("DirectML.dll")).map_err(|e| e.to_string())?;
         // SAFETY: 絶対パスの DLL を読むだけ。以後ずっと使うので解放しない
         unsafe { LoadLibraryW(&windows::core::HSTRING::from(dll.as_os_str())) }.map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-fn environment(dir: &Path, gpu: bool) -> Result<ort::environment::Environment> {
+fn environment(gpu: bool) -> Result<ort::environment::Environment> {
     static DIRECTML: OnceLock<Result<(), String>> = OnceLock::new();
     let mut env = ENV.lock().unwrap();
-    if let (true, Err(e)) = (gpu, DIRECTML.get_or_init(|| load_directml(dir))) {
+    if let (true, Err(e)) = (gpu, DIRECTML.get_or_init(load_directml)) {
         bail!("DirectML.dll を読み込めません: {e}");
     }
     if env.is_none() {
-        let made = ort::init_from(dir.join(super::setup::RUNTIME))
+        let made = ort::init_from(dir().join(super::setup::RUNTIME))
             .map_err(|e| {
                 anyhow!(
                     "onnxruntime.dll を読み込めません。Visual C++ 再頒布可能パッケージ \
@@ -76,7 +91,7 @@ fn environment(dir: &Path, gpu: bool) -> Result<ort::environment::Environment> {
 
 fn session(dir: &Path, file: &str, gpu: Option<&Gpu>, fixed: &[(&str, usize)]) -> Result<Session> {
     let bad = |e: ort::Error<_>| anyhow!("{e}");
-    let mut b = Session::builder(&environment(dir, gpu.is_some())?)?
+    let mut b = Session::builder(&environment(gpu.is_some())?)?
         .with_log_level(ort::logging::LogLevel::Error)
         .map_err(bad)?
         .with_parallel_execution(false)
@@ -168,7 +183,7 @@ impl Decoder {
         io.bind_input("total_len", &Tensor::from_array(([1], vec![total as i32]))?)?;
         let out = s.run_binding(io)?;
         let logits = out["logits"].try_extract_tensor::<f32>()?.1;
-        Ok(logits[..VOCAB].to_vec())
+        Ok(logits.to_vec())
     }
 }
 
@@ -177,6 +192,7 @@ pub struct Model {
     pub stop: Arc<AtomicBool>,
     /// 動かしている最中に計算が失敗した。作り直すまで使わない方がよい
     pub broken: bool,
+    pub rules: Ruleset,
     dir: std::path::PathBuf,
     gpu: Option<Gpu>,
     mel: Mel,
@@ -191,7 +207,7 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn open(dir: &Path, device: Device, log: &dyn Fn(&str)) -> Result<Self> {
+    pub fn open(rules: Ruleset, device: Device, log: &dyn Fn(&str)) -> Result<Self> {
         let all = gpu::list();
         let gpu = match device {
             Device::Cpu => None,
@@ -203,22 +219,23 @@ impl Model {
         };
         let Some(g) = gpu else {
             log("CPUで動かします（GPUより数倍遅くなります）");
-            return Self::load(dir, None);
+            return Self::load(rules, None);
         };
-        match Self::load(dir, Some(g.clone())).and_then(|mut m| m.self_test(1).map(|_| m)) {
+        match Self::load(rules, Some(g.clone())).and_then(|mut m| m.self_test(1).map(|_| m)) {
             Ok(m) => {
                 log(&format!("GPUで動かします: {}", g.name));
                 Ok(m)
             }
             Err(e) if device == Device::Auto => {
                 log(&format!("{} では動かせないので、CPUに切り替えます（遅くなります）: {e:#}", g.name));
-                Self::load(dir, None)
+                Self::load(rules, None)
             }
             Err(e) => Err(e),
         }
     }
 
-    fn load(dir: &Path, gpu: Option<Gpu>) -> Result<Self> {
+    fn load(rules: Ruleset, gpu: Option<Gpu>) -> Result<Self> {
+        let dir = &model_dir(rules);
         let g = gpu.as_ref();
         let mel = Mel::new(&std::fs::read(dir.join("mel.bin"))?)?;
         let s = session(dir, "encoder.onnx", g, &[])?;
@@ -230,6 +247,7 @@ impl Model {
         let m = Self {
             stop: Arc::default(),
             broken: false,
+            rules,
             dir: dir.to_path_buf(),
             gpu,
             mel,
@@ -250,7 +268,7 @@ impl Model {
     }
 
     fn check(&mut self, i: usize) -> Result<f32> {
-        let (n, want) = PROBES[i];
+        let (n, want) = probes(self.rules)[i];
         let mut worst = 0f32;
         for (a, b) in self.probe(n)?.iter().zip(want) {
             if a.is_nan() || (a - b).abs() > 1.0 {
@@ -405,18 +423,22 @@ mod tests {
     /// モデルを入れてある PC でだけ動く。GPU があればそちらも確かめる。EXPECT を作り直すときは表示された値を写す。
     #[test]
     fn gives_the_expected_answer() {
-        let dir = super::super::setup::dir();
-        if !super::super::setup::ready() {
-            return;
+        for rules in [Ruleset::Std, Ruleset::Mania] {
+            if super::super::setup::ready(rules) {
+                answers(rules);
+            }
         }
-        let mut m = Model::load(&dir, None).unwrap();
-        for (n, _) in PROBES {
-            println!("{n} {:.2?}", m.probe(n).unwrap());
+    }
+
+    fn answers(rules: Ruleset) {
+        let mut m = Model::load(rules, None).unwrap();
+        for (n, _) in probes(rules) {
+            println!("{n} {:.2?}", m.probe(*n).unwrap());
         }
         println!("CPU のずれ {}", m.self_test(9).unwrap());
         let all = gpu::list();
         let Some(g) = gpu::best(&all) else { return };
-        let mut m = Model::load(&dir, Some(g.clone())).unwrap();
+        let mut m = Model::load(rules, Some(g.clone())).unwrap();
         println!("{} のずれ {}", g.name, m.self_test(9).unwrap());
 
         // 1語ずつ進めて段階の境目まで来たときの得点は、次の段階でまとめて読んだ得点と同じはず

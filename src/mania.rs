@@ -1,0 +1,353 @@
+//! osu!mania の譜面をルールで作る。どの目盛りを叩くかは standard と同じ選び方をし、
+//! ここでは同時に押す数、長押し、鍵の割り当てを決める。
+
+use anyhow::{Result, bail};
+
+use crate::check;
+use crate::generate::{
+    Made, Options, Song, active_ticks, level_name, set_breaks, timing_shell, trim_sliders,
+};
+use crate::math::*;
+use crate::osufile::{Beatmap, CLAP, FINISH, HitObject, Kind, TimingPoint, column_x};
+use crate::rhythm::{self, Grid, HEAD, TAIL, is_hit};
+
+/// 同じ鍵で、離してから次に押すまでにあける長さ (秒)
+const RELEASE: f64 = 0.06;
+/// 長押しの割合の標準
+const HOLDS: f64 = 0.15;
+
+pub fn name(keys: i32, stars: f64) -> String {
+    format!("{keys}K {}", level_name(stars))
+}
+
+/// 1秒あたりのノーツ数の出発点。★に合わせて後で直す。
+fn first_density(stars: f64, keys: i32) -> f64 {
+    interp(stars, &[1.0, 2.0, 3.0, 4.0, 5.0, 7.0], &[2.0, 4.5, 8.0, 12.0, 17.0, 28.0])
+        * (keys as f64 / 4.0).sqrt()
+}
+
+pub fn make_map(song: &Song, keys: u8, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> Result<Made> {
+    let stars = stars.clamp(1.0, 9.0);
+    let keys = keys as i32;
+    let f = &song.features;
+    let g = Grid::new(&song.tempo, (song.start - 0.05).max(0.0), song.end, song.div);
+    let act = active_ticks(song, &g);
+    let seconds: f64 = g.beat.iter().zip(&act).filter(|x| *x.1).map(|x| x.0 / g.div as f64).sum();
+    if seconds < 3.0 {
+        bail!("譜面を置ける区間がほとんどありません");
+    }
+    let power = rhythm::strength(f, &g);
+    let shell = timing_shell(song, stars, opt);
+    let base = first_density(stars, keys) * seconds * opt.density;
+    let share = opt.slider.unwrap_or(HOLDS);
+    let open = act.iter().filter(|a| **a).count();
+    let tick = median(&g.beat) / g.div as f64;
+    // 詰め方、同時押し、連打をどの★の流儀で許すか。遅い曲で★が届かないときは、上の★の流儀を借りる
+    let mut manner = stars;
+    let (mut few, mut many) = (0.0f64, f64::INFINITY);
+    let (mut density, mut placed) = (1.0, 0);
+    let mut best: Option<Made> = None;
+    let mut plain: Option<Made> = None; // 流儀を借りる前のいちばん良いもの
+    for _ in 0..24 {
+        // やさしいうちは、目盛りいっぱいには詰めない
+        let gap = interp(manner, &[1.2, 2.0, 2.7], &[0.4, 0.22, 0.0]);
+        let gap = ((gap / tick - 1e-6).ceil() as usize).max(1);
+        let want = ((base * density).round() as usize).max(8);
+        // ★が上がるほど同時押しも増やす。目盛りが足りない分も同時押しで補う
+        let together =
+            interp(manner, &[1.5, 3.0, 5.0, 7.0], &[1.1, 1.35, 1.6, 1.9]) * (keys as f64 / 4.0).powf(0.4);
+        let rows = ((want as f64 / together) as usize).clamp(6, (open * 9 / 10 / gap).max(6));
+        let labels = rhythm::by_rules_apart(f, &g, manner, rows, Some(&act), gap);
+        let labels = trim_sliders(labels, share.min(HOLDS), opt.seed);
+        let sizes = chord_sizes(&labels, &g, &power, want, keys);
+        let mut objects = arrange(&labels, &sizes, &g, song, keys, manner, opt.seed);
+        add_holds(&mut objects, &g, &power, keys, share);
+        let mut bm = Beatmap { objects, ..shell.clone() };
+        set_breaks(&mut bm);
+        even_scroll(&mut bm);
+        let got = check::stars(&bm)?;
+        log(&format!("★{got:.2}（目標 {stars:.2}）  密度×{density:.2}  {} ノーツ", bm.objects.len()));
+        let off = (got - stars).abs();
+        let count = bm.objects.len();
+        if best.as_ref().is_none_or(|b| off < (b.stars - stars).abs()) {
+            bm.version = name(keys, stars);
+            best = Some(Made {
+                beatmap: bm,
+                stars: got,
+                target: stars,
+                issues: vec![],
+                borrowed: 0.0,
+                ask: stars,
+            });
+        }
+        let full = count == placed && got < stars; // もう増やせない
+        placed = count;
+        if off < 0.06 || (full && manner > stars + 2.9) {
+            break;
+        }
+        if full {
+            plain = plain.or_else(|| best.clone());
+            manner += 0.5;
+            (few, many, placed) = (0.0, f64::INFINITY, 0);
+            continue;
+        }
+        if got < stars {
+            few = few.max(density)
+        } else {
+            many = many.min(density)
+        }
+        let guess = density * (stars / got.max(0.1)).powf(1.3).clamp(0.5, 1.8);
+        density = if guess > few && guess < many { guess } else { (few + many.min(few * 2.0 + 0.5)) / 2.0 };
+    }
+    let mut best = best.unwrap();
+    // 借りても★がほとんど上がらないなら、押しにくくなるだけなので借りない
+    if let Some(p) = plain.filter(|p| best.stars < stars - 0.3 && best.stars - p.stars < 0.2) {
+        best = p;
+    }
+    best.issues = check::problems(&best.beatmap, f.duration * 1000.0);
+    if best.stars < stars - 0.3 {
+        best.issues.push(format!("この曲では、★{:.1} より難しくできませんでした", best.stars));
+    }
+    Ok(best)
+}
+
+/// 割合が `share` になるまで、次に同じ鍵を押すまで間がある音を長押しにする。ほかの鍵は叩き続けてよい。
+fn add_holds(objects: &mut [HitObject], g: &Grid, power: &[f32], keys: i32, share: f64) {
+    let ticks: Vec<i32> = g.times.iter().map(|t| (t * 1000.0).round_ties_even() as i32).collect();
+    let mut next = vec![i32::MAX; keys as usize];
+    let mut able = vec![];
+    for (i, o) in objects.iter().enumerate().rev() {
+        let k = ticks.partition_point(|t| *t < o.time).min(ticks.len() - 1);
+        let beat = g.beat[k] * 1000.0;
+        let c = o.column(keys) as usize;
+        // 離してから押し直すまでに、4分の1拍はあける。長くても1拍まで
+        let room = (next[c] as f64 - (beat / 4.0).max(RELEASE * 1000.0)).min(o.time as f64 + beat) + 2.0;
+        let end = ticks[ticks.partition_point(|t| *t as f64 <= room) - 1];
+        next[c] = o.time;
+        let beats = (end - o.time) as f64 / beat;
+        if o.kind != Kind::Hold && end - o.time >= 100 && beats > 0.24 {
+            able.push((power[k] as f64 * beats.sqrt(), i, end));
+        }
+    }
+    let held = objects.iter().filter(|o| o.kind == Kind::Hold).count();
+    let want = (objects.len() as f64 * share).round() as usize;
+    able.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    for &(_, i, end) in able.iter().take(want.saturating_sub(held)) {
+        (objects[i].kind, objects[i].end_time) = (Kind::Hold, end);
+    }
+}
+
+/// 叩く目盛りごとに、同時に押す数。強い音ほど多くする。
+fn chord_sizes(labels: &[u8], g: &Grid, power: &[f32], want: usize, keys: i32) -> Vec<u8> {
+    let rows: Vec<usize> = (0..labels.len()).filter(|&i| is_hit(labels[i])).collect();
+    let most = (keys as f64 * 0.6).ceil() as u8;
+    let top = quantile(&rows.iter().map(|&i| power[i]).collect::<Vec<_>>(), 0.9) as f32;
+    let roomy = rows.len() * keys as usize / 2;
+    let short = want > roomy * 9 / 10;
+    let mut order: Vec<(f32, usize)> = vec![];
+    for (r, &i) in rows.iter().enumerate() {
+        // 前後が詰まっている所では、押し直しが要らない数までにする（それで足りなければ1つ増やす）
+        let near = |j: Option<&usize>| j.is_some_and(|&j| (g.times[j] - g.times[i]).abs() < 0.13);
+        let tight = near(r.checked_sub(1).and_then(|k| rows.get(k))) || near(rows.get(r + 1));
+        let limit = if tight { (keys / 2) as u8 + short as u8 } else { most };
+        order.extend((1..limit).map(|n| (power[i] / top.max(1e-6) - 0.45 * n as f32, i)));
+    }
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out = vec![0; labels.len()];
+    rows.iter().for_each(|&i| out[i] = 1);
+    order.iter().take(want.saturating_sub(rows.len())).for_each(|o| out[o.1] += 1);
+    out
+}
+
+/// 1小節ごとに変える、鍵の動き方
+#[derive(Clone, Copy)]
+enum Motion {
+    /// 隣へ順に進む (+1 / -1)
+    Stairs(i32),
+    /// 左右の手で交互に
+    Trill,
+    Free,
+}
+
+/// 鍵を割り当てる。
+fn arrange(
+    labels: &[u8],
+    sizes: &[u8],
+    g: &Grid,
+    song: &Song,
+    keys: i32,
+    stars: f64,
+    seed: u64,
+) -> Vec<HitObject> {
+    let n = keys as usize;
+    let ms = |t: f64| (t * 1000.0).round_ties_even() as i32;
+    // 同じ鍵の連打は、難しいほど速くても許す
+    let jack = interp(stars, &[1.5, 3.0, 5.0, 7.0], &[0.45, 0.3, 0.2, 0.15]);
+    let mut out = vec![];
+    let mut free = vec![f64::MIN; n]; // 最後に離した時刻
+    let mut used = vec![0usize; n]; // これまでに使った回数
+    let mut last: Vec<usize> = vec![];
+    let (mut at, mut motion) = (0i32, Motion::Free);
+    let mut rng = fastrand::Rng::with_seed(seed);
+    let mut bar = usize::MAX;
+    let bar_ticks = crate::analysis::METER * g.div;
+    for i in (0..labels.len()).filter(|&i| is_hit(labels[i])) {
+        let (t, beat) = (g.times[i], g.beat[i]);
+        let now = (i + g.pos[0]) / bar_ticks;
+        if now != bar {
+            bar = now;
+            // 4小節のうち1・3小節目を同じ動きにして、繰り返しを感じられるようにする
+            let part = (bar / 8 * 4 + [0, 1, 0, 2][bar % 4]) as u64;
+            rng = fastrand::Rng::with_seed(seed.wrapping_mul(31).wrapping_add(part));
+            motion = match rng.u8(..10) {
+                0..=2 => Motion::Stairs(1),
+                3..=5 => Motion::Stairs(-1),
+                6..=7 => Motion::Trill,
+                _ => Motion::Free,
+            };
+        }
+        let left = |c: usize| (c as f64 + 0.5) < n as f64 / 2.0;
+        let aim = match motion {
+            Motion::Stairs(d) => Some((at + d).rem_euclid(keys) as usize),
+            _ => None,
+        };
+        let mean_used = used.iter().sum::<usize>() as f64 / n as f64;
+        let mut score: Vec<(f64, usize)> = (0..n)
+            .filter(|&c| t - free[c] >= RELEASE)
+            .map(|c| {
+                let mut s = rng.f64() * 0.6 - (used[c] as f64 - mean_used) * 0.06;
+                if t - free[c] < jack {
+                    s -= 4.0 * (1.0 - (t - free[c]) / jack) + 1.0;
+                }
+                if aim == Some(c) {
+                    s += 1.5;
+                }
+                // 片手に偏らないよう、直前と反対の手を少し優先する
+                let one_hand = !last.is_empty() && last.iter().all(|l| left(*l) == left(last[0]));
+                if one_hand && left(c) != left(last[0]) {
+                    s += if matches!(motion, Motion::Trill) { 1.2 } else { 0.3 };
+                }
+                (s, c)
+            })
+            .collect();
+        let mut chosen: Vec<usize> = vec![];
+        for _ in 0..sizes[i] {
+            // 1つ選ぶたびに、もう押す手とは反対の手を選びやすくする
+            let side = chosen.iter().map(|c| if left(*c) { 1 } else { -1 }).sum::<i32>();
+            let tilt = |c: usize| if left(c) { -side as f64 } else { side as f64 } * 0.8;
+            let Some(k) = (0..score.len()).max_by(|a, b| {
+                (score[*a].0 + tilt(score[*a].1)).total_cmp(&(score[*b].0 + tilt(score[*b].1)))
+            }) else {
+                break;
+            };
+            // 2つ目からは、無理な連打になる鍵まで使って数をそろえなくてよい
+            if !chosen.is_empty() && score[k].0 < -2.0 {
+                break;
+            }
+            chosen.push(score.swap_remove(k).1);
+        }
+        let Some(&first) = chosen.first() else { continue };
+        at = first as i32;
+        let end = (labels[i] == HEAD)
+            .then(|| i + labels[i..].iter().position(|l| *l == TAIL).expect("閉じていない長押し"))
+            .map(|j| g.times[j])
+            .filter(|e| e - t >= (beat / 4.0).max(0.1) - 1e-6);
+        for (k, &c) in chosen.iter().enumerate() {
+            let mut o = HitObject::circle(ms(t), column_x(c as i32, keys), 192);
+            free[c] = t;
+            if let (0, Some(e)) = (k, end) {
+                (o.kind, o.end_time) = (Kind::Hold, ms(e));
+                free[c] = e;
+            }
+            if k == 0 {
+                if g.pos[i].is_multiple_of(g.div) && (g.pos[i] / g.div) % 2 == 1 && stars > 1.9 {
+                    o.hitsound |= CLAP;
+                }
+                if song.kiai.iter().any(|q| (q.0 - t).abs() < 0.02) {
+                    o.hitsound |= FINISH;
+                }
+            }
+            used[c] += 1;
+            out.push(o);
+        }
+        last = chosen;
+    }
+    out.sort_by_key(|o| (o.time, o.x));
+    out
+}
+
+/// mania では、赤線の拍が変わるとノーツの流れる速さも変わる。いちばん長い区間の速さにそろえる。
+pub fn even_scroll(bm: &mut Beatmap) {
+    let last = bm.objects.last().map_or(0.0, |o| o.time as f64);
+    let reds: Vec<(f64, f64)> =
+        bm.timing.iter().filter(|p| p.uninherited).map(|p| (p.time, p.beat_length)).collect();
+    let length = |k: usize| reds.get(k + 1).map_or(last, |r| r.0) - reds[k].0;
+    let Some(main) = (0..reds.len()).max_by(|a, b| length(*a).total_cmp(&length(*b))) else { return };
+    let main = reds[main].1;
+    let mut beat = main;
+    let mut out: Vec<TimingPoint> = vec![];
+    for mut p in std::mem::take(&mut bm.timing) {
+        if p.uninherited {
+            beat = p.beat_length;
+            let green = TimingPoint { uninherited: false, beat_length: -100.0 * main / beat, ..p.clone() };
+            out.push(p);
+            if (main / beat - 1.0).abs() > 0.002 {
+                out.push(green);
+            }
+        } else {
+            p.beat_length = -100.0 * main / beat;
+            // 同じ時刻に足したものは置き換える
+            out.pop_if(|l| !l.uninherited && l.time == p.time);
+            out.push(p);
+        }
+    }
+    bm.timing = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{click_song, extract};
+    use crate::generate::{Engine, Hints};
+
+    #[test]
+    fn makes_clean_maps() {
+        let s = Song::from_features(extract(&click_song(150.0, 0.2, 60.0)), Hints::default()).unwrap();
+        for keys in [4, 7] {
+            for stars in [1.5, 3.0, 4.5] {
+                let opt = Options { engine: Engine::Rule, keys: Some(keys), ..Default::default() };
+                let m = make_map(&s, keys, stars, &opt, &|_| {}).unwrap();
+                assert!(m.issues.is_empty(), "{keys}K {stars}: {:?}", m.issues);
+                assert!((m.stars - stars).abs() < 0.3, "{keys}K {stars}: {}", m.stars);
+                let b = &m.beatmap;
+                assert_eq!(b.keys(), Some(keys as i32));
+                let mut count = vec![0; keys as usize];
+                b.objects.iter().for_each(|o| count[o.column(keys as i32) as usize] += 1);
+                let (lo, hi) = (count.iter().min().unwrap(), count.iter().max().unwrap());
+                assert!(hi < &(lo * 2), "{keys}K {stars} の偏り: {count:?}");
+                let held = b.objects.iter().filter(|o| o.kind == Kind::Hold).count();
+                let held = held as f64 / b.objects.len() as f64;
+                assert!((held - HOLDS).abs() < 0.03, "{keys}K {stars} の長押し: {held}");
+                assert_eq!(make_map(&s, keys, stars, &opt, &|_| {}).unwrap().beatmap.dumps(), b.dumps());
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_stays_even() {
+        let red = |t, b| TimingPoint::red(t, b, 4);
+        let kiai = TimingPoint { uninherited: false, kiai: true, ..red(6000.0, -100.0) };
+        let mut m = Beatmap {
+            timing: vec![red(0.0, 400.0), red(5000.0, 200.0), kiai, red(8000.0, 400.0)],
+            objects: vec![HitObject::circle(30_000, 64, 192)],
+            ..Default::default()
+        };
+        even_scroll(&mut m);
+        // 流れる速さ = 緑線の倍率 / 1拍の長さ
+        for t in [100.0, 5000.0, 6500.0, 9000.0] {
+            let speed = m.sv_at(t) / m.red_at(t).beat_length;
+            assert!((speed * 400.0 - 1.0).abs() < 1e-9, "{t}: {speed}");
+        }
+        assert!(m.timing.iter().any(|p| p.kiai));
+    }
+}

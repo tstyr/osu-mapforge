@@ -36,7 +36,14 @@ pub fn problems(bm: &Beatmap, audio_ms: f64) -> Vec<String> {
         if !(0..=WIDTH as i32).contains(&o.x) || !(0..=HEIGHT as i32).contains(&o.y) {
             bad("画面外");
         }
-        if let Some(p) = i.checked_sub(1).map(|k| &bm.objects[k])
+        if let Some(keys) = bm.keys() {
+            let c = o.column(keys);
+            // 長い長押しは、間にほかの鍵のノーツをいくつも挟む
+            let before = bm.objects[..i].iter().rev().find(|p| p.column(keys) == c);
+            if before.is_some_and(|p| o.time < p.end() + 30) {
+                bad("同じ鍵の前のノーツと近すぎる");
+            }
+        } else if let Some(p) = i.checked_sub(1).map(|k| &bm.objects[k])
             && o.time < p.end() + if p.kind == Kind::Circle { 1 } else { 10 }
         {
             bad("前のノーツと時間が重なる");

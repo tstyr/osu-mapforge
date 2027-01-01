@@ -17,7 +17,8 @@ use crate::osufile::safe_name;
 use crate::paths;
 use crate::project::Project;
 
-const VERSION: u32 = 1;
+/// 2: osu!mania の譜面がある。前の版では読めないので、そのときだけ上げる
+const VERSION: u32 = 2;
 /// 譜面を作らなかった曲は、新しいものだけ残す
 const KEEP_EMPTY: usize = 5;
 const INDEX: &str = "song.json";
@@ -114,7 +115,7 @@ pub fn create(id: &str, name: &str, audio: &[u8]) -> Result<Project> {
 pub fn save(id: &str, p: &Project, maps: &[Entry]) -> Result<()> {
     let s = &p.song;
     let all = Saved {
-        version: VERSION,
+        version: if maps.iter().any(|m| m.opt.keys.is_some()) { VERSION } else { 1 },
         title: s.title.clone(),
         artist: s.artist.clone(),
         title_ascii: s.title_ascii.clone(),
@@ -147,12 +148,15 @@ pub fn set_background(id: &str, p: &Project) -> Result<()> {
 
 pub fn load(id: &str) -> Result<(Project, Vec<Entry>)> {
     let d = dir(id)?;
-    let s: Saved<Vec<Entry>> = serde_json::from_slice(&fs::read(d.join(INDEX))?)
-        .context("前に保存した内容を読めませんでした。「前の続き」の × で消すと、作り直せます")?;
+    let raw = fs::read(d.join(INDEX))?;
+    // 新しい版の中身は読めないかもしれないので、版だけを先に見る
+    let version = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v["version"].as_u64());
     ensure!(
-        s.version <= VERSION,
+        version.is_none_or(|v| v <= VERSION as u64),
         "この曲は新しい版の mapforge で作ったものです。mapforge を更新してください"
     );
+    let s: Saved<Vec<Entry>> = serde_json::from_slice(&raw)
+        .context("前に保存した内容を読めませんでした。「前の続き」の × で消すと、作り直せます")?;
     let mut p = Project::open(&source(&d)?, Hints::default())?;
     let song = &mut p.song;
     (song.title, song.artist) = (s.title, s.artist);

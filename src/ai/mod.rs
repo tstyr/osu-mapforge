@@ -2,6 +2,7 @@
 
 pub mod decode;
 pub mod gpu;
+mod mania;
 pub mod mel;
 pub mod model;
 mod post;
@@ -19,6 +20,7 @@ use crate::check;
 use crate::generate::{Made, Options, Song, level_name, quiet_limit, set_breaks, timing_shell};
 use crate::osufile::{Beatmap, HitObject, Kind};
 pub use model::{Device, Model};
+pub use tokens::Ruleset;
 
 /// AIに渡す音（16kHz モノラル、最大音量を 1 にそろえる）。
 /// 元の実装は、折り返しを防がずただ直線でつないで 16kHz にした音を使っている。きれいに変換すると
@@ -67,12 +69,15 @@ pub enum Job {
 }
 
 /// 同じ曲で分かった (指示, 結果の★)。ほかの難易度を作るとき、試作の代わりにする。
-/// AIは曲と拍と★の指示だけで作るので、ほかの設定 (`Options`) が違っても使ってよい。
+/// AIは曲と拍と★の指示（mania では鍵数と長押しの率も）だけで作るので、ほかの設定 (`Options`) が
+/// 違っても使ってよい。
 #[derive(Default)]
 pub struct Known {
     song: Weak<Features>,
     /// 拍の区間 (始まり, 1拍)
     beats: Vec<(f64, f64)>,
+    /// mania の鍵数と長押しの率
+    game: Option<(u8, Option<f64>)>,
     pairs: Vec<(f64, f64)>,
 }
 
@@ -81,12 +86,13 @@ impl Known {
     /// ★がこれより離れた結果は当てにしない。ずれ方は★によって変わることがある
     const REACH: f64 = 1.5;
 
-    /// song について分かっていること。前と違う曲や拍なら、空から始める。
-    fn of(&mut self, song: &Song) -> &mut Self {
+    /// song について分かっていること。前と違う曲や拍、遊び方なら、空から始める。
+    fn of(&mut self, song: &Song, opt: &Options) -> &mut Self {
         let now = Arc::downgrade(&song.features);
         let beats: Vec<_> = song.tempo.segments.iter().map(|s| (s.time, s.beat_length)).collect();
-        if !self.song.ptr_eq(&now) || self.beats != beats {
-            *self = Self { song: now, beats, pairs: vec![] };
+        let game = opt.keys.map(|k| (k, opt.slider));
+        if !self.song.ptr_eq(&now) || self.beats != beats || self.game != game {
+            *self = Self { song: now, beats, game, pairs: vec![] };
         }
         self
     }
@@ -145,7 +151,7 @@ pub fn make_map_knowing(
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
     let plan = Plan { stars, trial: trial.is_some(), careful: opt.careful };
-    plan.carry_out(known.of(song), &|| stop.load(Relaxed), log, |t| match t.round {
+    plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
             let made = run(t.ask, opt.seed, trial, "AIで難しさを合わせています")?;
             let got = made.stars / TRIAL_SHARE;
@@ -281,12 +287,14 @@ fn attempt(
         stars: ask,
         year: 2022,
         hitsounds: true,
-        slider_multiplier: shell.slider_multiplier,
-        cs: shell.cs,
+        game: match opt.keys {
+            Some(keys) => tokens::Game::Mania { keys, holds: opt.slider },
+            None => tokens::Game::Std { slider_multiplier: shell.slider_multiplier, cs: shell.cs },
+        },
         song_length: audio.len() as f64 * 1000.0 / decode::RATE as f64,
     };
     let reds: Vec<_> = shell.timing.iter().map(|p| (p.time, p.beat_length, p.meter)).collect();
-    let timing = decode::timing_track(&reds, order.song_length);
+    let timing = decode::timing_track(order.vocab(), &reds, order.song_length);
     let silent = silences(song);
     // 選んだ範囲が丸ごと無音なら、聴かせるまでもなく空にする
     let empty = range.is_some_and(|r| silent.iter().any(|s| s.0 <= r.0 as f64 && r.1 as f64 <= s.1));
@@ -298,9 +306,17 @@ fn attempt(
             bail!("中止しました");
         }
         let mut since = None;
+        let mut guard = opt.keys.map(|k| mania::Guard::new(k, prompt));
         let got = model.write(&audio[windows[i].sample.min(audio.len())..], prompt, rules, |logits| {
+            if let Some(g) = &guard {
+                g.apply(logits);
+                mania::keep_to_the_beat(logits);
+            }
             rules.apply(logits, since, decode::TEMPERATURE);
             let t = decode::sample(logits, decode::TOP_P, &mut rng);
+            if let Some(g) = &mut guard {
+                g.saw(t);
+            }
             if tokens::TIME.contains(&t) {
                 since = Some(t);
             }
@@ -321,9 +337,16 @@ fn attempt(
         bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
     }
     set_breaks(&mut bm);
+    if opt.keys.is_some() {
+        crate::mania::even_scroll(&mut bm);
+    }
     let mut issues = check::problems(&bm, song.features.duration * 1000.0);
     let got = check::stars(&bm)?;
-    bm.version = format!("AI {}", level_name(got)); // 狙いどおりとは限らないので、結果で名付ける
+    // 狙いどおりとは限らないので、結果で名付ける
+    bm.version = match bm.keys() {
+        Some(k) => format!("AI {}", crate::mania::name(k, got)),
+        None => format!("AI {}", level_name(got)),
+    };
     if range.is_none() && (got - stars).abs() > 0.7 {
         issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
     }
@@ -357,12 +380,17 @@ fn clear_silence(bm: &mut Beatmap, silent: &[(f64, f64)], last: f64) {
         let quiet = silent.iter().map(|s| s.0).filter(|a| *a >= head).fold(f64::MAX, f64::min);
         let mut keep = !silent.iter().any(|s| s.0 < head && head < s.1);
         if keep && end > quiet {
-            if o.kind == Kind::Spinner {
+            if matches!(o.kind, Kind::Spinner | Kind::Hold) {
                 let red = bm.red_at(quiet);
                 let tick = red.beat_length / 4.0;
                 let to = red.time + ((quiet - red.time) / tick).floor() * tick;
-                o.end_time = to.round_ties_even() as i32;
-                keep = o.end_time - o.time >= MIN_SPIN;
+                let to = to.round_ties_even() as i32;
+                if o.kind == Kind::Spinner {
+                    keep = to - o.time >= MIN_SPIN;
+                } else if (to - o.time) as f64 <= tick / 2.0 {
+                    o.kind = Kind::Circle; // 離す所がないので、ただのノーツにする
+                }
+                o.end_time = if o.kind == Kind::Circle { 0 } else { to };
             } else if quiet - head < end - quiet || end > last {
                 // 余韻に少し掛かるスライダーは残し、ほとんどが無音なら頭だけを円にする
                 o = HitObject {
@@ -391,7 +419,8 @@ mod tests {
 
     /// 本家 (PyTorch版) の実行記録: 各窓の前置きと出力、最後にできた譜面。
     /// 同じ出力をもらったとき、同じ前置きを作り、同じ譜面に組み立てられるかを見る。
-    fn replay(file: &str, name: &str) {
+    /// keys があれば mania。
+    fn replay(file: &str, name: &str, keys: Option<u8>) {
         let mut z = Npz::read(std::fs::File::open(file).unwrap()).unwrap();
         let mut ints = |k: &str| z.take(&format!("{name}.{k}")).unwrap().i64();
         let (prompts, outs) = (ints("prompts"), ints("outs"));
@@ -407,13 +436,15 @@ mod tests {
             stars: info[0],
             year: 2022,
             hitsounds: false,
-            slider_multiplier: shell.slider_multiplier,
-            cs: shell.cs,
+            game: match keys {
+                Some(keys) => tokens::Game::Mania { keys, holds: Some(info[5]).filter(|h| *h >= 0.0) },
+                None => tokens::Game::Std { slider_multiplier: shell.slider_multiplier, cs: shell.cs },
+            },
             song_length: samples as f64 / 16.0,
         };
         let range = (info[2] >= 0.0).then_some((info[2] as i32, info[3] as i32));
         let reds: Vec<_> = shell.timing.iter().map(|p| (p.time, p.beat_length, p.meter)).collect();
-        let timing = decode::timing_track(&reds, order.song_length);
+        let timing = decode::timing_track(order.vocab(), &reds, order.song_length);
         let windows = decode::windows(samples, range);
         assert_eq!(windows.len(), prompt_len.len());
         let (mut a, mut b) = (0, 0);
@@ -426,7 +457,16 @@ mod tests {
             Ok(out)
         })
         .unwrap();
-        same_map(&post::assemble(&shell, &events, &[]), &want);
+        let got = post::assemble(&shell, &events, &[]);
+        let Some(keys) = keys else { return same_map(&got, &want) };
+        let notes = |m: &Beatmap| {
+            let mut v = m.objects.clone();
+            v.iter_mut().for_each(|o| o.x = o.column(keys as i32)); // x の丸め方だけは違ってよい
+            v.sort_by_key(|o| (o.time, o.x));
+            v
+        };
+        assert!(got.objects.iter().any(|o| o.kind == Kind::Hold));
+        assert_eq!(notes(&got), notes(&want), "{name}");
     }
 
     fn same_map(got: &Beatmap, want: &Beatmap) {
@@ -644,16 +684,25 @@ mod tests {
     fn known_belongs_to_one_song() {
         let s = song_with_rests();
         let mut k = Known::default();
-        (0..40).for_each(|i| k.of(&s).add(2.0 + i as f64 / 10.0, 3.0));
+        let std = Options::default();
+        (0..40).for_each(|i| k.of(&s, &std).add(2.0 + i as f64 / 10.0, 3.0));
         k.add(MAX_ASK, 5.0); // 頭打ちのものは覚えない
         assert_eq!((k.pairs.len(), k.pairs[Known::MOST - 1].0), (Known::MOST, 5.9));
-        assert_eq!(k.of(&s.clone()).pairs.len(), Known::MOST);
+        assert_eq!(k.of(&s.clone(), &std).pairs.len(), Known::MOST);
         // 拍を変えたら使わない
         let other = s.clone().with_tempo(Hints { bpm: Some(120.0), ..Default::default() });
-        assert!(k.of(&other).pairs.is_empty());
+        assert!(k.of(&other, &std).pairs.is_empty());
         k.add(3.0, 3.0);
         // 中身が同じでも、別に読み込んだ曲では使わない
-        assert!(k.of(&song_with_rests()).pairs.is_empty());
+        assert!(k.of(&song_with_rests(), &std).pairs.is_empty());
+
+        // 遊び方が違えば使わない
+        k.add(3.0, 3.0);
+        let mania = Options { keys: Some(4), ..Default::default() };
+        let (s, song) = (song_with_rests(), &mut k);
+        song.of(&s, &mania).add(3.0, 3.0);
+        assert_eq!(song.of(&s, &mania).pairs.len(), 1);
+        assert!(song.of(&s, &Options { keys: Some(7), ..Default::default() }).pairs.is_empty());
 
         // 覚えがあれば試作をせず、その分を見込んで頼む
         k.add(4.0, 3.0);
@@ -669,12 +718,14 @@ mod tests {
 
     #[test]
     fn replays_the_original() {
-        replay("tests/data/ai_replay.npz", "clip6");
-        replay("tests/data/ai_replay.npz", "clip2");
+        replay("tests/data/ai_replay.npz", "clip6", None);
+        replay("tests/data/ai_replay.npz", "clip2", None);
+        replay("tests/data/mania_replay.npz", "mania4", Some(4));
+        replay("tests/data/mania_replay.npz", "mania7", Some(7));
         let more = ".local/golden/replay_full.npz"; // 手元にだけある長い記録
         if std::path::Path::new(more).exists() {
-            replay(more, "full");
-            replay(more, "clip");
+            replay(more, "full", None);
+            replay(more, "clip", None);
         }
     }
 }
