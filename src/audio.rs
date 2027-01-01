@@ -1,5 +1,6 @@
 //! 音声の読み込みと、.osz に入れる音声の用意。
 
+use std::io::Cursor;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,8 +13,8 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::TrackType;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::StandardTag;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::{StandardTag, StandardVisualKey, Visual};
 
 pub struct Audio {
     pub rate: u32,
@@ -36,6 +37,54 @@ fn codecs() -> &'static CodecRegistry {
     })
 }
 
+/// これより大きい埋め込み画像は使わない
+const COVER_LIMIT: usize = 20 << 20;
+
+/// ジャケットに使う順（小さいほど先）。表紙、指定なし、その他の絵、アイコンの順
+fn cover_rank(usage: Option<StandardVisualKey>) -> u8 {
+    use StandardVisualKey::{FileIcon, FrontCover, Other, OtherIcon};
+    match usage {
+        Some(FrontCover) => 0,
+        None | Some(Other) => 1,
+        Some(FileIcon | OtherIcon) => 3,
+        Some(_) => 2,
+    }
+}
+
+fn pick_cover<'a>(best: &mut Option<(u8, Vec<u8>)>, visuals: impl Iterator<Item = &'a Visual>) {
+    for v in visuals {
+        let rank = cover_rank(v.usage);
+        if !v.data.is_empty() && v.data.len() <= COVER_LIMIT && best.as_ref().is_none_or(|b| rank < b.0) {
+            *best = Some((rank, v.data.to_vec()));
+        }
+    }
+}
+
+/// FLAC は画像の欄が壊れているだけで開けなくなるので、画像を余白扱いにした写しを作る。
+/// FLAC でないときや、画像が無いときは None。
+fn hide_flac_pictures(mut b: Vec<u8>) -> Option<Vec<u8>> {
+    let mut at = 0;
+    if b.starts_with(b"ID3") {
+        at = 10 + b.get(6..10)?.iter().fold(0, |n, &x| n << 7 | usize::from(x & 0x7f));
+    }
+    if b.get(at..at.checked_add(4)?)? != b"fLaC" {
+        return None;
+    }
+    at += 4;
+    let mut hidden = false;
+    while let Some(&[kind, x, y, z]) = b.get(at..at + 4) {
+        if kind & 0x7f == 6 {
+            b[at] = kind & 0x80 | 1;
+            hidden = true;
+        }
+        if kind & 0x80 != 0 {
+            break;
+        }
+        at += 4 + u32::from_be_bytes([0, x, y, z]) as usize;
+    }
+    hidden.then_some(b)
+}
+
 pub fn decode(path: &Path) -> Result<Audio> {
     let file =
         std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
@@ -45,10 +94,18 @@ pub fn decode(path: &Path) -> Result<Audio> {
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(e);
     }
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, Default::default(), Default::default())
-        .context(what)?;
+    let probe = |source: Box<dyn MediaSource>| {
+        let mss = MediaSourceStream::new(source, Default::default());
+        symphonia::default::get_probe().probe(&hint, mss, Default::default(), Default::default())
+    };
+    let mut format = match probe(Box::new(file)) {
+        Ok(f) => f,
+        Err(e) => match std::fs::read(path).ok().and_then(hide_flac_pictures) {
+            Some(b) => probe(Box::new(Cursor::new(b))),
+            None => Err(e),
+        }
+        .context(what)?,
+    };
     let container = format.format_info().short_name;
     let track = format.default_track(TrackType::Audio).context(what)?;
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).context(what)?;
@@ -109,8 +166,17 @@ pub fn decode(path: &Path) -> Result<Audio> {
         bail!("曲が短すぎます（5秒以上必要です）");
     }
     let (mut title, mut artist) = (None, None);
+    let mut cover = None;
     let mut meta = format.metadata();
-    if let Some(rev) = meta.skip_to_latest() {
+    // 画像は古い版（ファイル先頭の ID3v2 など）にしか無いことがあるので、全部の版を見る
+    while let Some(rev) = meta.current() {
+        let per_track = rev.per_track.iter().flat_map(|t| &t.metadata.visuals);
+        pick_cover(&mut cover, rev.media.visuals.iter().chain(per_track));
+        if meta.pop().is_none() {
+            break;
+        }
+    }
+    if let Some(rev) = meta.current() {
         for t in &rev.media.tags {
             match &t.std {
                 Some(StandardTag::TrackTitle(s)) => title = Some(s.trim().to_string()),
@@ -120,7 +186,8 @@ pub fn decode(path: &Path) -> Result<Audio> {
         }
     }
     let filled = |s: Option<String>| s.filter(|v| !v.is_empty());
-    Ok(Audio { rate, channels, title: filled(title), artist: filled(artist), cover: None, as_is })
+    let cover = cover.map(|c| c.1);
+    Ok(Audio { rate, channels, title: filled(title), artist: filled(artist), cover, as_is })
 }
 
 impl Audio {
@@ -257,6 +324,88 @@ mod tests {
                 .fold(0.0, f32::max);
             assert!(err < 2e-3, "{a}->{b}: {err}");
         }
+    }
+
+    /// FLAC の PICTURE 欄（ID3 の APIC と同じ種類番号を使う）
+    fn picture(kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut b = kind.to_be_bytes().to_vec();
+        b.extend(9u32.to_be_bytes());
+        b.extend(b"image/png");
+        b.extend([0; 20]);
+        b.extend((data.len() as u32).to_be_bytes());
+        b.extend(data);
+        b
+    }
+
+    fn apic(kind: u8, data: &[u8]) -> Vec<u8> {
+        let body = [b"\0image/png\0".as_slice(), &[kind, 0], data].concat();
+        [b"APIC".as_slice(), &(body.len() as u32).to_be_bytes(), &[0, 0], &body].concat()
+    }
+
+    fn id3(frames: &[u8]) -> Vec<u8> {
+        let n = frames.len() as u32;
+        let size = [21, 14, 7, 0].map(|s| (n >> s & 0x7f) as u8);
+        [b"ID3\x03\0\0".as_slice(), &size, frames].concat()
+    }
+
+    fn base64(b: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in b.chunks(3) {
+            let n = (0..3).fold(0, |n, i| n << 8 | u32::from(c.get(i).copied().unwrap_or(0)));
+            for i in 0..4 {
+                out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reads_the_embedded_cover() {
+        let dir = std::env::temp_dir().join(format!("mapforge-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("a.wav"), 8000, &vec![0.1; 8000 * 6]);
+        let wav = std::fs::read(dir.join("a.wav")).unwrap();
+        let (front, back) = (b"\x89PNG\r\n\x1a\nfront", b"\x89PNG\r\n\x1a\nback");
+
+        // ID3v2: 後ろに置かれていても表紙を選ぶ
+        let tagged = [id3(&[apic(4, back), apic(3, front)].concat()), wav.clone()].concat();
+        std::fs::write(dir.join("b.wav"), tagged).unwrap();
+        assert_eq!(decode(&dir.join("b.wav")).unwrap().cover.as_deref(), Some(front.as_slice()));
+
+        // 中身の無い APIC があっても曲は読める
+        let broken = [id3(b"APIC\0\0\0\x03\0\0\0ab"), wav].concat();
+        std::fs::write(dir.join("c.wav"), broken).unwrap();
+        assert_eq!(decode(&dir.join("c.wav")).unwrap().cover, None);
+
+        // Vorbis の METADATA_BLOCK_PICTURE
+        for (value, want) in [(base64(&picture(3, front)), Some(front.as_slice())), ("AAAA".into(), None)] {
+            let mut ogg = vec![];
+            let mut enc = vorbis_rs::VorbisEncoderBuilder::new(
+                NonZeroU32::new(8000).unwrap(),
+                NonZeroU8::new(1).unwrap(),
+                &mut ogg,
+            )
+            .unwrap();
+            enc.comment_tag("METADATA_BLOCK_PICTURE", value).unwrap();
+            let mut enc = enc.build().unwrap();
+            enc.encode_audio_block([vec![0.1f32; 8000 * 6]]).unwrap();
+            enc.finish().unwrap();
+            std::fs::write(dir.join("d.ogg"), ogg).unwrap();
+            assert_eq!(decode(&dir.join("d.ogg")).unwrap().cover.as_deref(), want);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hides_only_the_flac_pictures() {
+        let flac = b"fLaC\x00\0\0\x01s\x86\0\0\x02pp".to_vec();
+        let mut want = flac.clone();
+        want[9] = 0x81;
+        assert_eq!(hide_flac_pictures(flac), Some(want.clone()));
+        assert_eq!(hide_flac_pictures(want), None);
+        assert_eq!(hide_flac_pictures(b"RIFF....".to_vec()), None);
+        assert_eq!(hide_flac_pictures(b"ID3\x7f\x7f\x7f\x7f\x7f\x7f\x7f".to_vec()), None);
     }
 
     #[test]
