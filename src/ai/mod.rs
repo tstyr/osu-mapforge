@@ -55,8 +55,9 @@ const CAREFUL_CLOSE: f64 = 0.3;
 const SLOPE: f64 = 0.93;
 const MIN_ASK: f64 = 1.0;
 const MAX_ASK: f64 = 8.0;
-/// osu!mania は同時押しを減らして★を下げられるので、その分だけ難しめに作らせる
+/// osu!mania は同時押しを減らして、catch は横の動きを狭めて★を下げられるので、その分だけ難しめに作らせる
 const LIFT: f64 = 0.25;
+const LIFT_CATCH: f64 = 0.5;
 
 /// 曲中では、無音がこれだけ (秒) 続いたらノーツを置かない。短い「止め」は曲の一部とみなす
 const REST: f64 = 1.0;
@@ -153,7 +154,11 @@ pub fn make_map_knowing(
     }
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
-    let lift = if opt.mode.keys().is_some() { LIFT } else { 0.0 };
+    let lift = match opt.mode {
+        Mode::Mania(_) => LIFT,
+        Mode::Catch => LIFT_CATCH,
+        _ => 0.0,
+    };
     let plan = Plan { stars, lift, trial: trial.is_some(), careful: opt.careful };
     plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
@@ -165,7 +170,12 @@ pub fn make_map_knowing(
             let (made, raw) = run(t.ask, opt.seed.wrapping_add(k as u64), None, &format!("AIで生成中{nth}"))?;
             let got = made.stars;
             if got < raw {
-                log(&format!("★{raw:.2} だったので、同時押しを減らして ★{got:.2} にしました"));
+                let how = if opt.mode == Mode::Catch {
+                    "横の動きを狭めて"
+                } else {
+                    "同時押しを減らして"
+                };
+                log(&format!("★{raw:.2} だったので、{how} ★{got:.2} にしました"));
             }
             Ok((made, raw, got))
         }
@@ -364,9 +374,12 @@ fn attempt(
     }
     let raw = check::stars(&bm)?;
     let mut got = raw;
-    if range.is_none()
-        && let Some((eased, stars)) = crate::mania::ease(&bm, stars, &song.features)?
-    {
+    let eased = match opt.mode {
+        _ if range.is_some() => None,
+        Mode::Catch => crate::catch::ease(&bm, stars)?,
+        _ => crate::mania::ease(&bm, stars, &song.features)?,
+    };
+    if let Some((eased, stars)) = eased {
         (bm, got) = (eased, stars);
     }
     let mut issues = check::problems(&bm, song.features.duration * 1000.0);

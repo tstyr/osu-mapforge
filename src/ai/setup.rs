@@ -168,7 +168,12 @@ pub fn ready(rules: Ruleset) -> bool {
     use std::sync::LazyLock;
     static STAMPS: LazyLock<[String; 4]> = LazyLock::new(|| Ruleset::ALL.map(stamp));
     let want = &STAMPS[rules as usize];
-    fs::read_to_string(model_dir(rules).join("ready")).is_ok_and(|s| s == *want)
+    let dir = model_dir(rules);
+    fs::read_to_string(dir.join("ready")).is_ok_and(|s| s == *want)
+        && ["encoder.onnx", "decoder.onnx", "encoder.bin", "decoder.bin", "mel.bin"]
+            .iter()
+            .all(|f| dir.join(f).is_file())
+        && FROM_WHEEL.iter().all(|f| self::dir().join(f.1).is_file())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -277,7 +282,10 @@ fn download_with(
 ) -> Result<()> {
     let part = to.with_extension("part");
     if fs::metadata(to).is_ok_and(|m| m.len() == r.size) {
-        return Ok(());
+        if hash(to)? == r.sha256 {
+            return Ok(());
+        }
+        fs::remove_file(to)?; // 置いてある間に壊れた
     }
     let mb = |b: u64| b / 1_000_000;
     let mut fails = 0;
@@ -471,6 +479,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             flag.store(true, Relaxed);
         });
+        fs::write(dir.join("x"), [0; 1000]).unwrap(); // 大きさだけ合う壊れたものは、取り直す
         let t = std::time::Instant::now();
         let e = download_with(&r, &dir.join("x"), "試験", &stop, Duration::from_millis(500), &|_| {});
         assert!(e.unwrap_err().to_string().contains("中止しました"));

@@ -193,6 +193,9 @@ fn make(a: Make) -> Result<()> {
     let usual = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
     let mut sets = a.keys.map_or(a.mode, |k| vec![(Mode::Mania(k), vec![])]);
     sets.iter_mut().filter(|s| s.1.is_empty()).for_each(|s| s.1 = usual.clone());
+    let all = || sets.iter().flat_map(|s| &s.1);
+    anyhow::ensure!(all().all(|x| (1.0..=9.0).contains(x)), "★は 1〜9 で指定してください");
+    anyhow::ensure!(all().count() <= web::MAX_MAPS, "1曲に入れられる譜面は{}個までです", web::MAX_MAPS);
     let mania = sets.iter().any(|s| s.0.keys().is_some());
     anyhow::ensure!(a.holds.is_none() || mania, "--holds は osu!mania の譜面を作るときだけ使えます");
     let mut style = None;

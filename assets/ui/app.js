@@ -52,8 +52,11 @@ const checked = (name) => document.querySelector(`[name=${name}]:checked`).value
 // 作るもの: 遊び方ごとの★の一覧。数は自由
 let sets = [{ mode: "osu", stars: [2.3, 3.4, 4.7] }];
 const total = () => sets.reduce((n, s) => n + s.stars.length, 0);
+// 難易度が1つもない行は、作らないものとして扱う
+const wanted = () => sets.filter((s) => s.stars.length);
+const shown = () => total() ? wanted() : sets;
 // 選んだ遊び方に要るAIのうち、まだ入っていないもの
-const needAi = () => [...new Set(sets.map((s) => rulesOf(s.mode)))].filter((r) => !aiReady[r]);
+const needAi = () => [...new Set(wanted().map((s) => rulesOf(s.mode)))].filter((r) => !aiReady[r]);
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
@@ -67,17 +70,17 @@ function sync() {
   $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? `譜面を${total()}個作る` : song.stale ? `今の拍で${total()}個作り直す` : `${total()}個追加する`; $("make").disabled = $("remake").disabled = !total();
   $("app").dataset.state = song || busy ? "ready" : "empty";
   $("score").hidden = !song;
-  const eng = checked("engine"), std = sets.some((s) => s.mode === "osu"), need = needAi();
-  const byRule = sets.filter((s) => s.mode !== "osu" && (eng === "style" || eng === "ai" && need.includes(rulesOf(s.mode))));
+  const eng = checked("engine"), std = shown().some((s) => s.mode === "osu"), want = wanted(), need = needAi();
+  const byRule = want.filter((s) => s.mode !== "osu" && (eng === "style" || eng === "ai" && need.includes(rulesOf(s.mode))));
   $("styleHow").hidden = !std; $("styleRow").hidden = eng !== "style";
-  $("holdsRow").hidden = !sets.some((s) => isMania(s.mode));
+  $("holdsRow").hidden = !shown().some((s) => isMania(s.mode));
   $("byRule").hidden = !byRule.length;
   $("byRule").textContent = `${byRule.map((s) => modeName(s.mode)).join("、")} は${eng === "ai" ? "、AIを入れるまでは" : ""}ルールで作ります。`;
   $("aiSize").textContent = `最初の1回だけ、${need.map((r) => r === "osu" ? "osu!" : r).join("、")} 用に約 ${(0.9 * need.length).toFixed(1)}GB のダウンロードが必要です。`;
   $("aiSetup").hidden = eng !== "ai" || !need.length;
   $("carefulRow").hidden = eng !== "ai";
   // 1つもAIで作れないなら、先にAIを入れてもらう
-  document.querySelector(".actions").hidden = eng === "ai" && (std ? !aiReady.osu : byRule.length === sets.length);
+  document.querySelector(".actions").hidden = eng === "ai" && want.length > 0 && (need.includes("osu") || byRule.length === want.length);
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
   $("addSet").hidden = sets.length === MODES.length;
   $("stop").hidden = !making;
@@ -318,7 +321,7 @@ function pour(m, half) {
       continue;
     }
     if (!o.p) { put(o, o.t, o.x, "fruit"); continue; }
-    const beat = (song.segments.findLast((g) => g[0] <= o.t + 1) ?? song.segments[0])[1], span = (o.e - o.t) / o.s, marks = [[o.t, "fruit"]];
+    const beat = o.b, span = (o.e - o.t) / o.s, marks = [[o.t, "fruit"]];
     for (let k = 0; k < o.s; k++) {
       const ticks = []; for (let d = beat; d < span - 10; d += beat) ticks.push(o.t + k * span + (k % 2 ? span - d : d));
       marks.push(...ticks.sort((a, b) => a - b).map((t) => [t, "drop"])); if (k + 1 < o.s) marks.push([o.t + (k + 1) * span, "fruit"]);
@@ -420,7 +423,7 @@ function listMaps() {
     b.append(s, h, v); b.onclick = () => { cur = i; listMaps(); sync(); }; row.append(b, x); return row;
   }));
   const m = maps[cur];
-  $("info").textContent = m ? `${m.objects.length}ノーツ、${m.keys ? `長押し${Math.round(m.objects.filter((o) => o.hold).length / m.objects.length * 100)}%、` : m.mode === "taiko" ? "" : `AR${m.ar}、`}OD${m.od}、${{ osu: "全部300", taiko: "全部良", catch: "全部取る" }[m.mode] ?? "全部MAX"}なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
+  $("info").textContent = m ? `${m.objects.length}ノーツ、${m.keys ? `長押し${Math.round(m.objects.filter((o) => o.hold).length / (m.objects.length || 1) * 100)}%、` : m.mode === "taiko" ? "" : `AR${m.ar}、`}OD${m.od}、${{ osu: "全部300", taiko: "全部良", catch: "全部取る" }[m.mode] ?? "全部MAX"}なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
 }
 const mmss = (t) => `${Math.floor(t / 60000)}:${String(Math.floor(t / 1000) % 60).padStart(2, "0")}`;
 // 止まっているときは、何か変わったときだけ描く（AIの作成中に CPU と GPU を取り合わない）
@@ -450,11 +453,11 @@ function listSets(focus) {
       n.oninput = () => { if (n.value) s.stars[k] = +n.value; look(); };
       n.onchange = () => { if (!n.value) n.value = s.stars[k]; };
       del.onclick = () => { s.stars.splice(k, 1); setsChanged(); };
-      p.append(n, del); if (focus === s && k === s.stars.length - 1) setTimeout(() => n.select()); return p;
+      p.append(n, del); if (focus === s && k === s.stars.length - 1) setTimeout(() => { n.focus(); n.select(); }); return p;
     });
     const add = el("button", { type: "button", className: "add", textContent: "＋", title: "難易度を足す" }); add.setAttribute("aria-label", `${name} の難易度を足す`);
     add.onclick = () => { const top = Math.max(0, ...s.stars); s.stars.push(PRESETS.find((x) => x > top) ?? Math.min(9, Math.round(top * 10 + 5) / 10)); setsChanged(s); };
-    const drop = el("button", { type: "button", className: "add", textContent: "−", title: `${name} を作らない`, hidden: sets.length < 2 });
+    const drop = el("button", { type: "button", className: "drop-set", textContent: "消す", title: `${name} を作らない`, hidden: sets.length < 2 }); drop.setAttribute("aria-label", `${name} の行を消す`);
     drop.onclick = () => { sets.splice(i, 1); setsChanged(); };
     row.append(pick, ...pills, add, drop); return row;
   }));
@@ -463,7 +466,7 @@ function listSets(focus) {
 let instead = false;
 const engine = (v) => { document.querySelector(`[name=engine][value=${v}]`).checked = true; };
 function setsChanged(focus) {
-  if (!sets.some((s) => s.mode === "osu")) { if (checked("engine") === "style") { instead = true; engine("rule"); } } else if (instead) { instead = false; if (checked("engine") === "rule") engine("style"); }
+  if (!shown().some((s) => s.mode === "osu")) { if (checked("engine") === "style") { instead = true; engine("rule"); } } else if (instead) { instead = false; if (checked("engine") === "rule") engine("style"); }
   listSets(focus); sync();
 }
 $("addSet").onclick = () => { const s = { mode: MODES.find(([m]) => !sets.some((x) => x.mode === m))[0], stars: [...sets[sets.length - 1].stars] }; sets.push(s); setsChanged(); };
@@ -494,7 +497,7 @@ const long = (fn) => during("始めています", async () => {
   try { await fn(); } finally { making = false; }
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
-$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { rules: needAi() })); await status(); });
+$("aiGo").onclick = () => long(async () => { try { await wait(await post("/api/ai", { rules: needAi() })); } finally { await status(); } });
 for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).onchange = rename;
 $("other").onclick = () => during("曲を閉じています", async () => {
   stop(); song = buffer = null; maps = []; cur = 0; sel = null;

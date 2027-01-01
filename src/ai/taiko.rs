@@ -3,7 +3,7 @@
 use super::post::{Change, groups};
 use super::tokens::{Event, Kind};
 use crate::osufile::{self, HitObject, TimingPoint};
-use crate::taiko::{self, ROLL_X};
+use crate::taiko::{self, MIN_BALLOON, ROLL_X};
 
 /// これより近い (ms) 2つのノーツは叩き分けられないので、後のほうを除く
 const TOO_CLOSE: i32 = 20;
@@ -37,6 +37,9 @@ pub fn notes(events: &[Event], reds: &[TimingPoint]) -> (Vec<HitObject>, Vec<(i3
             Kind::DrumrollEnd | Kind::DendenEnd => {
                 let open = if g.kind == Kind::DrumrollEnd { &mut roll } else { &mut balloon };
                 let Some((o, with)) = open.take().filter(|(o, _)| o.time < time) else { continue };
+                if g.kind == Kind::DendenEnd && time - o.time < MIN_BALLOON {
+                    continue; // 短すぎて叩けない（本家は残す）
+                }
                 (HitObject { end_time: time, ..o }, with)
             }
             _ => continue,
@@ -144,6 +147,7 @@ mod tests {
         assert_eq!(count(&[(400, DrumrollEnd), (800, DendenEnd), (1200, Circle)]), 1); // 始まりがない
         let empty = [(400, Drumroll), (400, DrumrollEnd), (800, Denden), (700, DendenEnd), (900, Circle)];
         assert_eq!(count(&empty), 1); // 長さがない
+        assert_eq!(count(&[(400, Denden), (600, DendenEnd), (900, Circle)]), 1); // 短すぎて叩けない
         // 始まりが2つあれば後のほうを使う。種類の違う終わりでは閉じない
         let bm = made(&[(400, Drumroll), (800, Drumroll), (1000, DendenEnd), (1600, DrumrollEnd)]);
         assert_eq!(spans(&bm), [(800, osufile::Kind::Slider, 1600)]);

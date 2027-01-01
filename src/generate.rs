@@ -547,7 +547,7 @@ fn splice_timing(old: &[TimingPoint], new: &[TimingPoint], start: f64, end: f64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{click_song, extract};
+    use crate::analysis::{SR, click_song, extract};
 
     fn song() -> Song {
         Song::from_features(extract(&click_song(150.0, 0.2, 60.0)), Hints::default()).unwrap()
@@ -565,6 +565,27 @@ mod tests {
             })
             .collect();
         Arc::new(Style::build(&maps).unwrap())
+    }
+
+    /// 1拍の4分の1だけずれた所にしか音がない曲。やさしい譜面では使わない所だけれど、空や落ちるのは困る。
+    #[test]
+    fn sounds_only_between_beats() {
+        let mut y = vec![0.0f32; (18.0 * SR as f64) as usize];
+        for k in 0..20 {
+            let at = ((0.9375 + 0.75 * k as f64 - 0.1275) * SR as f64) as usize;
+            for i in 0..(0.255 * SR as f64) as usize {
+                y[at + i] = 0.5 * (i as f32 / SR as f32 * 440.0 * std::f32::consts::TAU).sin();
+            }
+        }
+        let hints = Hints { bpm: Some(80.0), offset_ms: Some(0.0), div: Some(4) };
+        let s = Song::from_features(extract(&y), hints).unwrap();
+        for mode in [Mode::Std, Mode::Taiko, Mode::Catch, Mode::Mania(4), Mode::Mania(7)] {
+            for stars in [1.0, 1.7, 2.5, 4.0] {
+                let opt = Options { engine: Engine::Rule, mode, ..Default::default() };
+                let m = make_map(&s, stars, &opt, &|_| {}).unwrap();
+                assert!(!m.beatmap.objects.is_empty(), "{mode} {stars}");
+            }
+        }
     }
 
     #[test]

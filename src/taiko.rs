@@ -15,7 +15,7 @@ pub const WHISTLE: i32 = 2;
 /// 連打の始まりの x。位置は見た目に出ないが、長い連打も画面に収まるよう左端から折り返す
 pub const ROLL_X: i32 = 0;
 /// でんでんの、いちばん短い長さ (ms)
-const MIN_BALLOON: i32 = 300;
+pub const MIN_BALLOON: i32 = 300;
 /// OD と HP。ランク譜面の基準（Kantan は OD 3 以下・HP 8 以上、Inner Oni は OD 6 以上・HP 5 以上など）に合わせる
 const OD: [f64; 10] = [2.0, 2.5, 3.5, 4.2, 4.8, 5.2, 5.8, 6.2, 6.5, 7.0];
 const HP: [f64; 10] = [8.5, 8.3, 7.7, 6.8, 6.3, 5.7, 5.5, 5.2, 5.0, 5.0];
@@ -49,6 +49,10 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
     let mut manner = stars;
     while manner < stars + 3.1 {
         let plan = Plan::new(&ear, &g, &act, manner, opt.density.clamp(0.25, 4.0));
+        if plan.most == 0 {
+            manner += 0.5; // やさしい譜面では使わない所にしか音がない
+            continue;
+        }
         let run = |want: usize, best: &mut Option<Made>| -> Result<f64> {
             let mut bm = Beatmap { objects: plan.write(want), ..shell.clone() };
             even_scroll(&mut bm);
@@ -90,7 +94,9 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
         }
         break;
     }
-    let mut best = best.unwrap();
+    let Some(mut best) = best else {
+        bail!("この★で叩ける音がありません。★を上げてみてください")
+    };
     // 借りても★がほとんど上がらないなら、叩きにくくなるだけなので借りない
     if let Some(p) = plain.filter(|p| best.stars < stars - 0.3 && best.stars - p.stars < 0.2) {
         best = p;

@@ -34,7 +34,7 @@ const MAX_UPLOAD: usize = 300 << 20;
 /// 手本づくりで一度に読む譜面の上限
 pub const MAX_LEARN: usize = 600;
 /// 1曲に入れられる譜面の数
-const MAX_MAPS: usize = 60;
+pub const MAX_MAPS: usize = 60;
 /// 開いたままにしておく曲の数。閉じても、手元に残したものから開き直せる
 const KEEP: usize = 6;
 /// これだけ使われなければ、AIモデルを片付けて GPU を空ける
@@ -433,6 +433,8 @@ fn map_json(e: &Entry) -> Result<Value> {
                 d["p"] = curve_path(o, 8.0).iter().map(|p| json!([round(p.0, 1), round(p.1, 1)])).collect();
                 d["s"] = o.slides.into();
                 d["eh"] = json!(o.edge_sounds);
+                // catch の粒の間隔
+                d["b"] = json!(b.red_at(o.time as f64).beat_length / b.tick_rate.max(0.1));
             }
             Kind::Spinner => d["spin"] = true.into(),
             Kind::Hold => d["hold"] = true.into(),
@@ -597,7 +599,12 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
     if total == 0 {
         return Err(anyhow!("難易度を1つ以上入れてください").into());
     }
-    let room = MAX_MAPS - if q.replace { 0 } else { s.maps.lock().unwrap().len().min(MAX_MAPS) };
+    // 拍を変える前の譜面は、新しく作ると除かれる
+    let kept = {
+        let (maps, p) = (s.maps.lock().unwrap(), s.project.read().unwrap());
+        maps.iter().filter(|m| !q.replace && p.fits(&m.made.beatmap)).count()
+    };
+    let room = MAX_MAPS.saturating_sub(kept);
     if total > room {
         return Err(anyhow!(
             "1曲に入れられる譜面は{MAX_MAPS}個までです（今回は{total}個、空きは{room}個）。難易度を減らすか、いらないものを消してください"
@@ -635,7 +642,8 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
                 Err(_) if maker.stop.load(Relaxed) && !added.is_empty() => break,
                 Err(e) if !added.is_empty() => {
                     trouble.push(format!("{what} は作れませんでした: {e:#}"));
-                    failed = Some(opt.mode);
+                    // ルールなら、その★だけの事情かもしれない
+                    failed = (opt.engine == Engine::Ai).then_some(opt.mode).or(failed);
                     continue;
                 }
                 Err(e) => return Err(e),

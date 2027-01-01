@@ -113,7 +113,8 @@ const MOST_EASED: f64 = 0.25;
 /// 減らした譜面とその★を返す。減らす必要がないか、減らせないなら None。
 pub fn ease(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f64)>> {
     let Some(keys) = bm.keys() else { return Ok(None) };
-    if check::stars(bm)? <= stars {
+    let before = check::stars(bm)?;
+    if before <= stars {
         return Ok(None);
     }
     let sound = f.mix();
@@ -177,7 +178,8 @@ pub fn ease(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f
             }
         }
     }
-    Ok(Some(best))
+    // 1つ減らしただけで行き過ぎるなら、減らさない
+    Ok(Some(best).filter(|b| (b.1 - stars).abs() < before - stars))
 }
 
 /// 割合が `share` になるまで、次に同じ鍵を押すまで間がある音を長押しにする。ほかの鍵は叩き続けてよい。
@@ -424,6 +426,11 @@ mod tests {
         );
         // 狙いより低いものには触らない。遠すぎる狙いでも、減らしすぎない
         assert!(ease(&m.beatmap, 5.0, &s.features).unwrap().is_none());
+        // 減らしてかえって遠くなるなら、減らさない
+        for off in [0.001, 0.003, 0.01] {
+            let eased = ease(&m.beatmap, m.stars - off, &s.features).unwrap();
+            assert!(eased.is_none_or(|(_, got)| (got - m.stars + off).abs() < off));
+        }
         let (b, _) = ease(&m.beatmap, 1.0, &s.features).unwrap().unwrap();
         assert!(b.objects.len() as f64 >= old.len() as f64 * (1.0 - MOST_EASED));
     }

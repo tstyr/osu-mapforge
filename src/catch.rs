@@ -8,7 +8,7 @@ use crate::generate::{
     Made, Options, Song, active_ticks, lookup1, set_breaks, timing_shell, to_notes, trim_sliders,
 };
 use crate::math::*;
-use crate::osufile::{Beatmap, HitObject, Kind, WIDTH, curve_path};
+use crate::osufile::{Beatmap, HEIGHT, HitObject, Kind, WIDTH, curve_path};
 use crate::placement::Note;
 use crate::rhythm::{self, CIRCLE, Grid, TAIL, is_hit};
 
@@ -236,6 +236,93 @@ pub fn problems(bm: &Beatmap) -> Vec<String> {
         out.push(format!("{first:.0}ms: やさしい譜面なのにハイパーダッシュがある（全部で{n}か所）"));
     }
     out
+}
+
+/// 横の動きは、狭めてもこの割合まで
+const MOST_EASED: f64 = 0.35;
+/// 動きの真ん中は、前後これだけの平均 (ms)
+const AROUND: f64 = 1500.0;
+
+/// ★が狙いより高いとき、横の動きを狭めて近づける。時刻もスライダーの長さもそのまま。
+/// 狭めた譜面とその★を返す。狭める必要がないか、近づかないなら None。
+pub fn ease(bm: &Beatmap, stars: f64) -> Result<Option<(Beatmap, f64)>> {
+    let before = check::stars(bm)?;
+    if before <= stars {
+        return Ok(None);
+    }
+    let mid = middles(bm);
+    let mut best: Option<(Beatmap, f64)> = None;
+    let (mut low, mut high) = (MOST_EASED, 1.0);
+    for _ in 0..8 {
+        let share = (low + high) / 2.0;
+        let objects = bm.objects.iter().zip(&mid).map(|(o, c)| squeeze(o, *c, share)).collect();
+        let now = Beatmap { objects, ..bm.clone() };
+        let got = check::stars(&now)?;
+        if got > stars {
+            high = share
+        } else {
+            low = share
+        }
+        let nearest = best.as_ref().map_or(before - stars, |b| (b.1 - stars).abs());
+        if (got - stars).abs() < nearest {
+            best = Some((now, got));
+        }
+    }
+    Ok(best)
+}
+
+/// それぞれのノーツのころの、動きの真ん中の x。大きな流れは残すので、画面の真ん中には集まらない。
+fn middles(bm: &Beatmap) -> Vec<f64> {
+    let all: Vec<(f64, f64)> =
+        bm.objects.iter().filter(|o| o.kind != Kind::Spinner).map(|o| (o.time as f64, o.x as f64)).collect();
+    let middle = |o: &HitObject| {
+        let t = o.time as f64;
+        let near =
+            &all[all.partition_point(|p| p.0 <= t - AROUND)..all.partition_point(|p| p.0 < t + AROUND)];
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for (at, x) in near {
+            let w = 1.0 - (at - t).abs() / AROUND;
+            (sum, weight) = (sum + w * x, weight + w);
+        }
+        if weight > 0.0 { sum / weight } else { o.x as f64 }
+    };
+    bm.objects.iter().map(middle).collect()
+}
+
+/// 横の動きを c を中心に share 倍へ狭める。スライダーは余った長さを縦に使い、長さを変えない。
+fn squeeze(o: &HitObject, c: f64, share: f64) -> HitObject {
+    let to = |x: f64| c + share * (x - c);
+    let mut new = HitObject { x: to(o.x as f64).round() as i32, ..o.clone() };
+    if o.kind == Kind::Slider {
+        let path = curve_path(o, 32.0);
+        let step = o.length / (path.len() - 1) as f64;
+        let (mut y, mut up) = ((o.y as f64).clamp(0.0, HEIGHT), false);
+        new.y = y.round() as i32;
+        new.points = vec![];
+        for w in path.windows(2) {
+            let dx = share * (w[1].0 - w[0].0);
+            let dy = (step * step - dx * dx).max(0.0).sqrt();
+            // できるだけ元の向きに。縦にはみ出すときは折り返す
+            if (w[1].1 - w[0].1).abs() > 1.0 {
+                up = w[1].1 < w[0].1;
+            }
+            let next = if up { y - dy } else { y + dy };
+            if !(0.0..=HEIGHT).contains(&next) {
+                up = !up;
+            }
+            y = if up { y - dy } else { y + dy };
+            new.points.push((to(w[1].0).round() as i32, y.round() as i32));
+        }
+        // 端まで届くよう、少し先まで描いておく
+        let (a, b) =
+            (new.points.iter().rev().nth(1).copied().unwrap_or((new.x, new.y)), new.points.last_mut());
+        if let Some(b) = b {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            *b = (b.0 + (dx as f64 * 0.2).round() as i32, b.1 + (dy as f64 * 0.2).round() as i32);
+        }
+        new.curve = 'L';
+    }
+    new
 }
 
 /// start..end (ms) だけ差し替えた譜面の境目を直す。つないだせいで、やさしい譜面に急な動きや
@@ -584,6 +671,9 @@ pub fn make_map(song: &Song, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> R
     if gap > 1 && g.div == 4 {
         // 目の粗いリズムは、拍と裏拍だけに乗せる
         act.iter_mut().zip(&g.pos).for_each(|(a, pos)| *a &= pos.is_multiple_of(2));
+        if act.iter().filter(|a| **a).count() < 8 {
+            act = sound.clone(); // 細かい所にしか音がない
+        }
     }
     let (mut density, mut spread) = (1.0, 1.0);
     // 折り返しの多さをどの★の流儀にするか。幅を広げても★が届かないときは、上の★の流儀を借りる
@@ -743,6 +833,40 @@ mod tests {
         peaks.push(peak);
         peaks.sort_by(|a, b| b.total_cmp(a));
         peaks.iter().zip(0..).map(|(p, k)| p * 0.94f64.powi(k)).sum::<f64>().sqrt() * 4.59
+    }
+
+    #[test]
+    fn eases_by_narrowing() {
+        let old = by_ai();
+        let was = check::stars(&old).unwrap();
+        let all = items(&old);
+        for down in [0.3, 0.8] {
+            let (new, got) = ease(&old, was - down).unwrap().unwrap();
+            assert!((got - was + down).abs() < 0.1, "{was} {got}");
+            assert_eq!(check::stars(&new).unwrap(), got);
+            let now = items(&new);
+            // 落ちてくるものの数も時刻も変わらず、横の動きだけが同じ割合で狭くなる
+            assert_eq!(now.len(), all.len());
+            assert!(now.iter().zip(&all).all(|(a, b)| a.time == b.time && a.part == b.part));
+            let moved =
+                |v: &[Item]| v.windows(2).map(|w| (w[1].x - w[0].x).abs()).sum::<f64>() / v.len() as f64;
+            assert!(moved(&now) < moved(&all));
+            assert!(missed(&now, &hypers(&now, new.cs), new.cs, DASH).is_empty());
+            for (a, b) in new.objects.iter().zip(&old.objects).filter(|o| o.1.kind == Kind::Slider) {
+                assert_eq!(
+                    (a.time, a.end_time, a.length, a.slides),
+                    (b.time, b.end_time, b.length, b.slides)
+                );
+                let (p, q) = (curve_path(a, 8.0), curve_path(b, 8.0));
+                let wide = |p: &[(f64, f64)]| {
+                    let (lo, hi) = p.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p.0), m.1.max(p.0)));
+                    hi - lo
+                };
+                assert!(wide(&p) <= wide(&q) + 8.0, "{} {}", wide(&p), wide(&q));
+            }
+        }
+        // 狙いより低いものには触らない
+        assert!(ease(&old, was + 0.1).unwrap().is_none());
     }
 
     #[test]

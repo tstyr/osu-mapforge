@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::ai::{self, Device, Job, Known, Model, Ruleset};
 use crate::background;
@@ -209,7 +209,9 @@ impl Maker {
             self.known = known;
             return made;
         }
-        generate::make_map(&p.song, stars, opt, log)
+        let made = generate::make_map(&p.song, stars, opt, log)?;
+        ensure!(!made.beatmap.objects.is_empty(), "ノーツを1つも置けませんでした。★を変えてみてください");
+        Ok(made)
     }
 
     /// start..end (ms) だけを、別の乱数で作り直す。
