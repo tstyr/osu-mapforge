@@ -127,6 +127,8 @@ pub fn render(osz: &[u8], version: &str, out: &Path, stop: &AtomicBool, log: &dy
     // 元の名前は長すぎたり記号だらけだったりするので、使わない
     fs::write(set.join("map.osu"), &map)?;
     let md5 = format!("{:x}", Md5::digest(&map));
+    let image = crate::osufile::parse(&String::from_utf8_lossy(&map)).background;
+    let bare = image.is_empty() || image.contains("..") || !set.join(image).is_file();
 
     // MAPFORGE_ENCODER: 試し撃ちをせずに、まずこれで圧縮する（失敗したときの動きを確かめる用）
     let forced = std::env::var("MAPFORGE_ENCODER").ok();
@@ -138,13 +140,13 @@ pub fn render(osz: &[u8], version: &str, out: &Path, stop: &AtomicBool, log: &dy
     if first == ON_CPU.name {
         log("GPUでは圧縮できないので、CPUを使います");
     }
-    let mut made = shoot(&work.0, &md5, first, stop, log);
+    let mut made = shoot(&work.0, &md5, bare, first, stop, log);
     if let Err(Failed { drawing: true, why }) = &made
         && first != ON_CPU.name
         && !stop.load(Relaxed)
     {
         log(&format!("{first} で圧縮できないので、CPUでやり直します（{}）", short(why)));
-        made = shoot(&work.0, &md5, ON_CPU.name, stop, log);
+        made = shoot(&work.0, &md5, bare, ON_CPU.name, stop, log);
     }
     ensure!(!stop.load(Relaxed), STOPPED);
     match made {
@@ -163,6 +165,7 @@ struct Failed {
 fn shoot(
     work: &Path,
     md5: &str,
+    bare: bool,
     encoder: &str,
     stop: &AtomicBool,
     log: &dyn Fn(&str),
@@ -176,7 +179,7 @@ fn shoot(
             let _ = fs::remove_file(app.join(f));
         }
         fs::create_dir_all(app.join("settings"))?;
-        fs::write(app.join("settings/mapforge.json"), settings(work, encoder).to_string())?;
+        fs::write(app.join("settings/mapforge.json"), settings(work, bare, encoder).to_string())?;
         let video = work.join("out/video.mp4");
         let _ = fs::remove_file(&video);
         let mut cmd = Command::new(app.join("danser-cli.exe"));
@@ -233,7 +236,9 @@ fn works(e: &Encoder, stop: &AtomicBool) -> bool {
 }
 
 /// 書いていない項目は danser の初期値になる。
-fn settings(work: &Path, encoder: &str) -> Value {
+/// bare: 背景のない譜面。danser に付いてくる絵は作者名の表記が要るので、真っ黒にして見せない。
+fn settings(work: &Path, bare: bool, encoder: &str) -> Value {
+    let dim = if bare { json!({ "Intro": 1, "Normal": 1, "Breaks": 1 }) } else { json!({ "Normal": 0.8 }) };
     let at = |d: &str| work.join(d).to_string_lossy().into_owned();
     let mut v = json!({
         // 初期値は osu! 本体のフォルダなので、必ず上書きする
@@ -252,7 +257,7 @@ fn settings(work: &Path, encoder: &str) -> Value {
             "FadeOutTime": 3,
             "SeizureWarning": { "Enabled": false },
             "Logo": { "Enabled": false },
-            "Background": { "Dim": { "Normal": 0.8 } },
+            "Background": { "Dim": dim },
         },
         "CursorDance": { "Movers": [{ "Mover": "linear" }] },
         "Recording": {
@@ -651,7 +656,7 @@ mod tests {
     fn settings_stay_inside_the_work_folder() {
         let work = Path::new("作業 場所");
         for e in ON_GPU.iter().chain([&ON_CPU]) {
-            let v = settings(work, e.name);
+            let v = settings(work, false, e.name);
             for d in ["OsuSongsDir", "OsuSkinsDir", "OsuReplaysDir"] {
                 assert!(v["General"][d].as_str().unwrap().starts_with("作業 場所"), "{d}");
             }
@@ -659,7 +664,9 @@ mod tests {
             assert_eq!(v["Recording"]["Encoder"], e.name);
             assert!(v["Recording"][e.name]["RateControl"].is_string(), "{}", e.name);
         }
-        assert!(settings(work, "nosuch")["Recording"]["nosuch"].is_null());
+        let dim = |bare| settings(work, bare, "libx264")["Playfield"]["Background"]["Dim"].clone();
+        assert!(dim(true)["Intro"] == 1 && dim(false)["Normal"] == 0.8);
+        assert!(settings(work, true, "nosuch")["Recording"]["nosuch"].is_null());
     }
 
     #[test]

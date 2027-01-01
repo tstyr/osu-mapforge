@@ -7,7 +7,8 @@ use mapforge::ai::{self, Device};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
 use mapforge::project::{Maker, Project};
 use mapforge::style::Style;
-use mapforge::{check, paths, video, web};
+use mapforge::roman::romanize;
+use mapforge::{background, check, paths, video, web};
 
 /// 好きな曲から osu! の譜面を作る。何も付けずに起動すると、ブラウザの画面が開きます。
 #[derive(Parser)]
@@ -116,6 +117,17 @@ struct Make {
     title: Option<String>,
     #[arg(long)]
     artist: Option<String>,
+    /// osu! の英字欄に入れる曲名。省略すると読みから付ける
+    #[arg(long)]
+    title_ascii: Option<String>,
+    #[arg(long)]
+    artist_ascii: Option<String>,
+    /// 背景の画像。省略すると、曲に埋め込まれた画像
+    #[arg(long)]
+    background: Option<PathBuf>,
+    /// AI: ★が狙いに近くなるまで作り直す
+    #[arg(long)]
+    careful: bool,
     /// 出力先のフォルダか .osz の名前
     #[arg(long, default_value = "out")]
     out: PathBuf,
@@ -130,8 +142,15 @@ fn make(a: Make) -> Result<()> {
     println!("曲を解析しています…");
     let hints = Hints { bpm: a.bpm, offset_ms: a.offset, div: a.div.and_then(|d| d.parse().ok()) };
     let mut p = Project::open(&a.audio, hints)?;
-    p.song.title = a.title.unwrap_or(p.song.title);
-    p.song.artist = a.artist.unwrap_or(p.song.artist);
+    let s = &mut p.song;
+    s.title = a.title.unwrap_or_else(|| s.title.clone());
+    s.artist = a.artist.unwrap_or_else(|| s.artist.clone());
+    s.title_ascii = a.title_ascii.unwrap_or_else(|| romanize(&s.title));
+    s.artist_ascii = a.artist_ascii.unwrap_or_else(|| romanize(&s.artist));
+    if let Some(f) = a.background {
+        let raw = std::fs::read(&f).with_context(|| format!("{} を読めません", f.display()))?;
+        p.background = Some(Arc::new(background::prepare(&raw)?));
+    }
     let t = &p.song.tempo;
     println!(
         "BPM {:.3}  1拍目 {:.0}ms  テンポ区間 {}  1拍を{}分割",
@@ -152,7 +171,7 @@ fn make(a: Make) -> Result<()> {
             println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
         }
     }
-    let opt = Options { engine, style, seed: a.seed, density: a.density, ..Default::default() };
+    let opt = Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
     let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
