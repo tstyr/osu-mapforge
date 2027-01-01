@@ -70,6 +70,7 @@
           <label><input type="radio" name="game" value="mania"><span>osu!mania</span></label>
         </div>
         <label class="num" id="keysRow">鍵数<select id="keys"><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select></label>
+        <div class="also" id="alsoRow" role="group" aria-label="一緒に作る osu!mania の譜面"><span>osu!mania も作る</span><label class="check"><input type="checkbox" name="also" value="4">4K</label><label class="check"><input type="checkbox" name="also" value="7">7K</label></div>
       </div>
       <div class="engines" role="radiogroup">
         <label id="styleHow"><input type="radio" name="engine" value="style" checked><b>手本</b><span>人が作った譜面の形をつなぐ。数秒</span></label>
@@ -88,6 +89,7 @@
       <label class="slide" id="densityRow">ノーツの量<input id="density" type="range" min="0.6" max="1.5" step="0.05" value="1"><output id="densityOut">標準</output></label>
       <label class="slide" id="holdsRow">長押しの量<input id="holds" type="range" min="-5" max="100" step="5" value="-5"><output id="holdsOut">おまかせ</output></label>
       <label class="check" id="carefulRow"><input type="checkbox" id="careful"><span>★が狙いに近くなるまで作り直す（時間は平均1.5倍、最大4回分）</span></label>
+      <p class="hint" id="alsoNote" hidden></p>
       <div class="actions"><button type="button" class="go" id="make">譜面を作る</button><button type="button" id="remake" hidden>全部入れ替える</button></div>
     </fieldset>
     <p class="error" id="error" role="alert" hidden></p>

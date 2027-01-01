@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mapforge::ai::{self, Device, Ruleset};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
-use mapforge::project::{self, Maker, Project};
+use mapforge::project::{self, Maker, Project, with_keys};
 use mapforge::roman::romanize;
 use mapforge::style::Style;
 use mapforge::{background, check, paths, video, web};
@@ -109,10 +109,13 @@ struct Make {
     #[arg(long, value_enum)]
     engine: Option<How>,
     /// osu!mania の譜面を、この鍵数で作る（4〜10）
-    #[arg(long, value_parser = clap::value_parser!(u8).range(4..=10))]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(4..=10), group = "mania")]
     keys: Option<u8>,
+    /// osu! の譜面に続けて、osu!mania の譜面もこの鍵数で作る（例: --also 4 7）
+    #[arg(long, num_args = 1.., value_parser = clap::value_parser!(u8).range(4..=10), group = "mania")]
+    also: Vec<u8>,
     /// osu!mania の長押しの割合（0〜1）
-    #[arg(long, requires = "keys")]
+    #[arg(long, requires = "mania")]
     holds: Option<f64>,
     /// 手本の名前か .npz のパス
     #[arg(long, default_value = "default")]
@@ -199,7 +202,7 @@ fn make(a: Make) -> Result<()> {
         style,
         seed: a.seed,
         density: a.density,
-        slider: a.holds,
+        slider: a.holds.filter(|_| a.keys.is_some()),
         keys: a.keys,
         careful: a.careful,
     };
@@ -207,8 +210,15 @@ fn make(a: Make) -> Result<()> {
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
     let show = a.verbose || engine == Engine::Ai;
-    for x in stars {
-        let m = maker.make(&p, x, &opt, &|s| {
+    let mania_ai = ai::setup::ready(Ruleset::Mania);
+    if engine == Engine::Ai && !a.also.is_empty() && !mania_ai {
+        println!(
+            "osu!mania 用のAIが無いので、osu!mania の譜面はルールで作ります（mapforge ai-setup --mania で入れられます）"
+        );
+    }
+    let sets = with_keys(opt, &a.also, a.holds, mania_ai);
+    for (opt, x) in sets.iter().flat_map(|o| stars.iter().map(move |x| (o, *x))) {
+        let m = maker.make(&p, x, opt, &|s| {
             if show {
                 println!("  {s}");
             }

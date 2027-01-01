@@ -43,6 +43,8 @@ function during(text, fn, quick) {
   return tail;
 }
 const checked = (name) => document.querySelector(`[name=${name}]:checked`).value;
+// osu! の譜面に続けて作る、osu!mania の鍵数
+const also = () => checked("game") === "mania" ? [] : [...document.querySelectorAll("[name=also]:checked")].map((c) => +c.value);
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
@@ -56,12 +58,15 @@ function sync() {
   $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? "譜面を作る" : song.stale ? "今の拍で作り直す" : "追加する";
   $("app").dataset.state = song || busy ? "ready" : "empty";
   $("score").hidden = !song;
-  const mania = checked("game") === "mania", eng = checked("engine"), ready = aiReady[mania ? "mania" : "std"];
-  $("styleHow").hidden = mania; $("keysRow").hidden = !mania; $("holdsRow").hidden = !mania;
+  const mania = checked("game") === "mania", eng = checked("engine"), ready = aiReady[mania ? "mania" : "std"], more = also();
+  $("styleHow").hidden = mania; $("keysRow").hidden = !mania; $("alsoRow").hidden = mania; $("holdsRow").hidden = !mania && !more.length;
   $("ruleNote").textContent = mania ? "音の強さに合わせて、鍵と同時押しを決める。数秒" : "打点と図形だけで作る。素直な配置";
-  $("aiSize").textContent = `最初の1回だけ、${mania ? "osu!mania 用に" : ""}約 0.9GB のダウンロードが必要です。`;
+  $("aiSize").textContent = `最初の1回だけ、${needMania() ? "osu!mania 用に" : ""}約 0.9GB のダウンロードが必要です。`;
   $("styleRow").hidden = eng !== "style";
-  $("aiSetup").hidden = eng !== "ai" || ready;
+  const byRule = more.length && (eng !== "ai" || !aiReady.mania), names = more.map((k) => `${k}K`).join("と");
+  $("aiSetup").hidden = eng !== "ai" || ready && !(more.length && byRule);
+  $("alsoNote").hidden = !more.length;
+  $("alsoNote").textContent = `選んだ難易度ごとに、${names}の譜面も作ります（合わせて${chosen.size * (1 + more.length)}個）。${!byRule ? "" : eng === "ai" ? `${names}は、osu!mania 用のAIを入れるまではルールで作ります。` : `${names}はルールで作ります。`}`;
   $("carefulRow").hidden = eng !== "ai";
   document.querySelector(".actions").hidden = eng === "ai" && !ready;
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
@@ -325,8 +330,8 @@ $("stars").append(...LEVELS.map(([name, v], i) => {
   d.style.setProperty("--c", ["#96ebaa", "#78c8ff", "#ffd76e", "#ff8caa", "#c9a4ff"][i]);
   b.type = "button"; b.textContent = name === "Extra" ? "X" : name[0]; b.title = name; b.setAttribute("aria-label", name); b.setAttribute("aria-pressed", chosen.has(name));
   n.type = "number"; n.min = 1; n.max = 9; n.step = 0.1; n.value = v; n.setAttribute("aria-label", `${name} の★`);
-  b.onclick = () => { chosen.has(name) ? chosen.delete(name) : chosen.set(name, +n.value); b.setAttribute("aria-pressed", chosen.has(name)); };
-  n.oninput = () => { chosen.set(name, +n.value); b.setAttribute("aria-pressed", true); };
+  b.onclick = () => { chosen.has(name) ? chosen.delete(name) : chosen.set(name, +n.value); b.setAttribute("aria-pressed", chosen.has(name)); sync(); };
+  n.oninput = () => { chosen.set(name, +n.value); b.setAttribute("aria-pressed", true); sync(); };
   d.append(b, n); return d;
 }));
 $("file").onchange = (e) => { if (e.target.files[0]) load(e.target.files[0]); e.target.value = ""; };
@@ -348,7 +353,7 @@ $("earlier").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset")
 $("later").onclick = () => setTempo(() => ({ ...manual(), offset: +$("offset").value + 5 }));
 $("flip").onclick = () => setTempo(() => ({ ...manual(), offset: Math.round(+$("offset").value + 30000 / +$("bpm").value) }));
 $("triple").onchange = () => setTempo(manual());
-document.querySelectorAll("[name=engine]").forEach((r) => { r.onchange = sync; });
+document.querySelectorAll("[name=engine], [name=also]").forEach((r) => { r.onchange = sync; });
 // 手本は osu! の譜面専用。osu!mania にしている間だけルールに替え、戻したら元に戻す
 let instead = false;
 const engine = (v) => { document.querySelector(`[name=engine][value=${v}]`).checked = true; };
@@ -357,13 +362,15 @@ document.querySelectorAll("[name=game]").forEach((r) => { r.onchange = () => {
   sync();
 }; });
 $("holds").oninput = (e) => { const v = +e.target.value; $("holdsOut").textContent = v < 0 ? "おまかせ" : v ? `${v}%` : "なし"; };
+// 次に入れるのが osu!mania 用のAIか
+const needMania = () => checked("game") === "mania" || also().length > 0 && aiReady.std;
 // 途中でやめられる作業
 const long = (fn) => during("始めています", async () => {
   making = true; $("stop").disabled = false; sync();
   try { await fn(); } finally { making = false; }
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
-$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { mania: checked("game") === "mania" })); await status(); });
+$("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", { mania: needMania() })); await status(); });
 for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).onchange = rename;
 $("other").onclick = () => during("曲を閉じています", async () => {
   stop(); song = buffer = null; maps = []; cur = 0; sel = null;
@@ -375,8 +382,8 @@ $("backFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = 
 const setBackground = (f) => during("背景を入れています", async () => { checkSize([f]); await api(`/api/song/${song.id}/background`, { method: "POST", body: f }); setBack(true); });
 $("backClear").onclick = () => during("背景を外しています", async () => { await api(`/api/song/${song.id}/background`, { method: "DELETE" }); setBack(false); });
 const make = (replace) => long(async () => {
-  const mania = checked("game") === "mania", holds = +$("holds").value;
-  const q = { keys: mania ? +$("keys").value : null, holds: mania && holds >= 0 ? holds / 100 : null, engine: checked("engine"), style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
+  const mania = checked("game") === "mania", holds = +$("holds").value, more = also();
+  const q = { keys: mania ? +$("keys").value : null, also: more, holds: (mania || more.length) && holds >= 0 ? holds / 100 : null, engine: checked("engine"), style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
   let v;
   // 失敗しても、途中までできた譜面は残っている
   try { v = await wait(await post(`/api/song/${song.id}/make`, q)); } catch (e) { setAll(await api(`/api/song/${song.id}`)); throw e; }

@@ -108,6 +108,26 @@ pub struct Maker {
     known: Known,
 }
 
+/// 1回の注文で作るものの一覧。first に続けて、同じ曲の osu!mania の譜面を also の鍵数ごとに作る。
+/// 手本は osu! の譜面専用で、osu!mania 用のAIは別に入れるものなので、使えないときはルールで作る。
+pub fn with_keys(first: Options, also: &[u8], holds: Option<f64>, mania_ai: bool) -> Vec<Options> {
+    let mut also = also.to_vec();
+    also.sort();
+    also.dedup();
+    let ai = first.engine == Engine::Ai;
+    let extra = also.into_iter().map(|k| Options {
+        engine: if ai && mania_ai { Engine::Ai } else { Engine::Rule },
+        style: None,
+        keys: Some(k),
+        slider: holds,
+        // AIは量の指示を受け付けないので、代わりにルールで作るときも標準にする
+        density: if ai { 1.0 } else { first.density },
+        ..first.clone()
+    });
+    let extra: Vec<_> = extra.collect();
+    std::iter::once(first).chain(extra).collect()
+}
+
 impl Maker {
     pub fn new(device: Device, stop: Arc<AtomicBool>) -> Self {
         Self { device, stop, model: None, known: Known::default() }
@@ -212,6 +232,24 @@ mod tests {
         for s in ["", "Username = \n", "Username = a@example.com", "LastUsername = x"] {
             assert_eq!(user_name(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn adds_mania_sets() {
+        let first = |engine| Options { engine, density: 1.3, careful: true, seed: 9, ..Default::default() };
+        let show = |v: Vec<Options>| -> Vec<_> {
+            assert!(v.iter().all(|o| o.careful && o.seed == 9));
+            v.into_iter().map(|o| (o.engine, o.keys, o.slider, o.density)).collect()
+        };
+        use Engine::*;
+        let got = show(with_keys(first(Style), &[7, 4, 7], Some(0.3), true));
+        let keys = |k, d| (Rule, Some(k), Some(0.3), d);
+        assert_eq!(got, [(Style, None, None, 1.3), keys(4, 1.3), keys(7, 1.3)]);
+        let got = show(with_keys(first(Ai), &[4], None, true));
+        assert_eq!(got, [(Ai, None, None, 1.3), (Ai, Some(4), None, 1.0)]);
+        let got = show(with_keys(first(Ai), &[4], Some(0.3), false));
+        assert_eq!(got, [(Ai, None, None, 1.3), keys(4, 1.0)]);
+        assert_eq!(with_keys(first(Rule), &[], None, true).len(), 1);
     }
 
     /// モデルと GPU がある PC でだけ動く。

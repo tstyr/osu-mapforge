@@ -26,6 +26,7 @@
 mapforge make 曲.mp3 --stars 2.3 3.5 5
 mapforge make 曲.mp3 --engine ai --stars 4.5
 mapforge make 曲.mp3 --keys 4 --stars 2.3 3.5
+mapforge make 曲.mp3 --stars 2.3 3.5 --also 4 7   # osu! の譜面と一緒に 4K と 7K も
 mapforge make 曲.mp3 --bpm 174 --offset 1234
 mapforge make 曲.mp3 --title-ascii "My Song" --background 絵.png --creator 自分の名前
 mapforge video 譜面.osz Insane --skin スキン.osk
@@ -40,6 +41,8 @@ osu! の譜面には英字の曲名欄もあるので、日本語の曲名は読
 ### osu!mania
 
 「作り方」の上で osu!mania に切り替えると、4〜10鍵の譜面を作れます。osu! の譜面と同じセットに混ぜられます。
+
+osu! の譜面を作るときに「osu!mania も作る」の 4K・7K にチェックを付けると、選んだ難易度ごとにその鍵数の譜面も続けて作ります。作り方がAIなら 4K・7K もAIで、それ以外はルールで作ります（osu!mania 用のAIを入れるまでは、AIを選んでいてもルールです）。
 
 - 作り方はルールとAIの2つです。手本は osu! の譜面専用です
 - AIは osu!mania 用のモデルを使うので、最初の1回だけ、さらに約0.9GBのダウンロードが必要です（コマンドなら `mapforge ai-setup --mania`）
