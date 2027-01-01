@@ -146,10 +146,8 @@ impl Maker {
         (start, end): (i32, i32),
         log: &dyn Fn(&str),
     ) -> Result<Made> {
-        let beats = |t: &TimingPoint| (t.time, t.beat_length);
-        let now = red_lines(&p.song.tempo);
-        if !old.beatmap.timing.iter().filter(|t| t.uninherited).map(beats).eq(now.iter().map(beats)) {
-            bail!("拍を変えた後は、先に「譜面を作る」で全体を作り直してください");
+        if !p.fits(&old.beatmap) {
+            bail!("拍を変えた後は、先に全体を作り直してください");
         }
         let new = if opt.engine == Engine::Ai {
             self.with_ai(log, |m| {
