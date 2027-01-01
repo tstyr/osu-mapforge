@@ -94,6 +94,7 @@ button:disabled { cursor: default; opacity: .5; }
 .pill:focus-within { outline: 3px solid #5b4be0; outline-offset: 1px; }
 .add { width: 25px; height: 25px; border-radius: 50%; padding: 0; line-height: 1; }
 .drop-set { border: 0; background: none; padding: 4px; font-size: 12px; text-decoration: underline; opacity: .75; margin-left: auto; }
+label.level { margin-top: 6px; } .level .hint { margin: 0 0 0 8px; }
 #addSet { font-size: 13px; width: 100%; border-style: dashed; margin-bottom: 4px; }
 .slide { display: grid; grid-template-columns: auto 1fr 44px; gap: 10px; align-items: center; margin: 8px 0; }
 .slide.small { grid-template-columns: auto 90px; margin: 0; }

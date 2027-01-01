@@ -60,7 +60,7 @@ const needAi = () => [...new Set(wanted().map((s) => rulesOf(s.mode)))].filter((
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
-  for (const id of ["title", "artist", "titleAscii", "artistAscii", "backPick", "backClear"]) $(id).disabled = !on;
+  for (const id of ["title", "artist", "titleAscii", "artistAscii", "backPick", "backClear", "level"]) $(id).disabled = !on;
   $("other").hidden = !song; $("other").disabled = busy;
   for (const b of $("names").querySelectorAll(".drop-map")) b.disabled = busy;
   $("redo").disabled = busy;
@@ -150,8 +150,14 @@ function setSong(s) {
     ? `途中でテンポが変わる曲です（${s.segments.length}区間）。BPMを書き換えると一定の速さとして扱います。`
     : "拍の音を鳴らして、曲と合っているか聴いてみてください。";
   if (s.stale) $("tempoNote").textContent = "拍を変えました。今ある譜面は前の拍のままです。作り直すと入れ替わります。";
+  $("level").checked = s.levels; $("levelText").textContent = s.louder ? `${Math.abs(s.louder)}dB ${s.louder > 0 ? "上げました" : "下げました"}` : s.levels ? "ちょうどよい音量です" : "";
   listMaps();
 }
+$("level").onchange = () => during("音量を変えています", async () => {
+  const at = now(); stop();
+  try { setSong(await post(`/api/song/${song.id}/level`, { on: $("level").checked })); } catch (e) { $("level").checked = song.levels; throw e; }
+  buffer = await ctx.decodeAudioData(await (await call(`/api/song/${song.id}/audio`)).arrayBuffer()); pausedAt = at;
+});
 // ボタンの分は、順番が来てから今の値で計算する（続けて押した分も全部効くように）
 const setTempo = (q) => during("拍を直しています", async () => {
   setSong(await post(`/api/song/${song.id}/tempo`, { div: $("triple").checked ? 3 : 4, ...(typeof q === "function" ? q() : q) }));

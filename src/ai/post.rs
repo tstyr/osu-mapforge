@@ -213,6 +213,7 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
         }
     }
     bm.objects.sort_by_key(|o| o.time);
+    shorten_early_sliders(&mut bm, &changes);
     add_green_lines(&mut bm, changes);
     for o in &mut bm.objects {
         fit_inside(o);
@@ -324,6 +325,22 @@ fn finish_slider(
     Some(o)
 }
 
+/// 最初の赤線より前では速さを変えられない。速いスライダーはそのままだと長く続いて次のノーツに重なるので、
+/// 同じ時間で終わる長さに縮める。
+fn shorten_early_sliders(bm: &mut Beatmap, changes: &[(i32, Change)]) {
+    let first = bm.timing[0].time;
+    let early = |o: &&mut HitObject| o.kind == osufile::Kind::Slider && o.time as f64 + 1.0 < first;
+    for o in bm.objects.iter_mut().filter(early) {
+        let speeds = changes.iter().filter_map(|c| match c.1 {
+            Change::Speed(v) if c.0 <= o.time => Some((c.0, v)),
+            _ => None,
+        });
+        if let Some((_, v)) = speeds.max_by_key(|c| c.0) {
+            o.length /= v.max(1.0);
+        }
+    }
+}
+
 /// 速さ・音量・サビの変わり目を緑線にする。
 fn add_green_lines(bm: &mut Beatmap, mut changes: Vec<(i32, Change)>) {
     changes.sort_by_key(|c| c.0);
@@ -414,5 +431,11 @@ mod tests {
         assert_eq!((o.time, o.x, o.y, o.slides, o.end_time, o.new_combo), (400, 112, 112, 2, 800, true));
         assert_eq!((o.length, b.sv_at(400.0)), (100.0, 2.0)); // 96px の線を 100px に伸ばす
         assert_eq!(o.points, [(212, 112)]);
+
+        // 最初の赤線より前でも、終わる時刻は変わらない
+        let late = Beatmap { timing: vec![red(1600.0, 400.0)], ..shell };
+        let b = assemble(&late, &ev, &[]);
+        let o = &b.objects[0];
+        assert_eq!((o.time, o.slides, o.end_time, o.length), (400, 2, 800, 50.0));
     }
 }

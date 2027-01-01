@@ -81,6 +81,11 @@ fn write(to: &Path, body: &[u8]) -> Result<()> {
     Ok(fs::rename(&tmp, to)?)
 }
 
+/// 元の音声ファイル
+pub fn source_of(id: &str) -> Result<PathBuf> {
+    source(&dir(id)?)
+}
+
 fn source(d: &Path) -> Result<PathBuf> {
     let all = fs::read_dir(d)?.flatten().map(|e| e.path());
     let mut all = all.filter(|p| p.file_stem().is_some_and(|s| s == "source"));

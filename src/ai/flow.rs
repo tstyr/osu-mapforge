@@ -1,0 +1,371 @@
+//! AIが作った osu! の譜面を、打ちやすい形に整える。
+//!
+//! AIは★を上げるとき、ジャンプを広げるより 1/4 拍の短い連打を増やしがちで、人の譜面の3倍以上も並べる。
+//! 少しやさしめに作らせ、弱い音の連打を人の譜面並みまで減らしてから、ジャンプを広げて狙いの★に届かせる。
+
+use anyhow::Result;
+
+use crate::analysis::{FPS, Features};
+use crate::check;
+use crate::math::interp;
+use crate::osufile::{Beatmap, HEIGHT, HitObject, Kind, WIDTH, curve_path};
+
+/// ★ごとの、1分あたりの短い連打の数。人の譜面 1136 枚の、多いほうから4分の1の所と、中央
+const STARS: [f64; 5] = [2.5, 3.4, 4.6, 5.9, 7.0];
+const BURSTS: [f64; 5] = [6.0, 13.0, 23.5, 36.0, 60.0];
+const CALM: [f64; 5] = [2.0, 5.3, 13.5, 20.0, 35.0];
+/// 1/2 拍のジャンプの大きさ（ノーツの直径が 1）。人の譜面の中央
+const JUMPS: [f64; 5] = [1.0, 1.2, 1.95, 2.3, 2.5];
+/// これより長い連打は流れとして作られたものなので、残す
+const SHORT: usize = 4;
+/// ジャンプの幅の倍率の範囲
+const NARROW: f64 = 0.7;
+const WIDE: f64 = 1.7;
+/// 仕上がりのジャンプの大きさの範囲。`JUMPS` の何倍か
+const SMALL: f64 = 0.9;
+const LARGE: f64 = 1.35;
+/// 人の譜面よりジャンプが小さいときは、★を少し超えても、ここまでは広げる
+const ALWAYS: f64 = 1.2;
+/// 動きの真ん中は、前後これだけの平均 (ms)
+const AROUND: f64 = 1500.0;
+
+type P = (f64, f64);
+
+fn far(a: P, b: P) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn head(o: &HitObject) -> P {
+    (o.x as f64, o.y as f64)
+}
+
+/// 離す所
+fn tail(o: &HitObject) -> P {
+    if o.kind == Kind::Slider && o.slides % 2 == 1 {
+        return curve_path(o, 8.0).last().copied().unwrap_or(head(o));
+    }
+    head(o)
+}
+
+fn radius(bm: &Beatmap) -> f64 {
+    54.4 - 4.48 * bm.cs
+}
+
+/// 次のノーツが 1/4 拍後に続くかどうか
+fn runs_on(bm: &Beatmap, i: usize) -> bool {
+    let o = &bm.objects;
+    let Some(next) = o.get(i + 1) else { return false };
+    let beats = (next.time - o[i].time) as f64 / bm.red_at(next.time as f64).beat_length;
+    o[i].kind == Kind::Circle && next.kind != Kind::Spinner && (0.2..0.3).contains(&beats)
+}
+
+/// 連打の (最初, 最後) の番号
+fn bursts(bm: &Beatmap) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < bm.objects.len() {
+        let n = (i..bm.objects.len()).take_while(|k| runs_on(bm, *k)).count();
+        if n > 0 {
+            out.push((i, i + n));
+        }
+        i += n.max(1);
+    }
+    out
+}
+
+/// 短い連打を、弱い音から 1/2 拍に直す。
+fn thin(bm: &Beatmap, stars: f64, per_minute: f64, f: &Features) -> Beatmap {
+    let all = bursts(bm);
+    let o = &bm.objects;
+    let (Some(first), Some(last)) = (o.first(), o.last()) else { return bm.clone() };
+    let minutes = (last.end() - first.time) as f64 / 60_000.0;
+    let most = (per_minute * minutes).round() as usize;
+    let sound = f.mix();
+    let power = |ms: i32| {
+        let at = (ms as f64 / 1000.0 * FPS).round() as usize;
+        let near = at.saturating_sub(1).min(sound.len())..(at + 2).min(sound.len());
+        sound[near].iter().fold(0f32, |m, v| m.max(*v)) as f64
+    };
+    // 1/2 拍の位置にない円
+    let between = |i: usize| {
+        let red = bm.red_at(o[i].time as f64);
+        let half = (o[i].time as f64 - red.time) / red.beat_length * 2.0;
+        o[i].kind == Kind::Circle && (half - half.round()).abs() > 0.3
+    };
+    // (弱さの順を決める値, 何番目の連打か)
+    let mut weak = vec![];
+    for (k, &(a, b)) in all.iter().enumerate() {
+        let gone: Vec<usize> = (a..=b).filter(|i| between(*i)).collect();
+        if b - a + 1 > SHORT || gone.is_empty() || between(b) && o[b].kind != Kind::Circle {
+            continue;
+        }
+        let beat = bm.red_at(o[a].time as f64).beat_length;
+        let near = |g: f64| g / beat < 1.1;
+        let before = k > 0 && near((o[a].time - o[all[k - 1].1].time) as f64);
+        let after = all.get(k + 1).is_some_and(|n| near((o[n.0].time - o[b].time) as f64));
+        // 立て続けの連打は休む所がないので、先に減らす
+        let crowd = 1.0 + 0.5 * (before as u8 + after as u8) as f64;
+        weak.push((gone.iter().map(|i| power(o[*i].time)).fold(0.0, f64::max) / crowd, k));
+    }
+    weak.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut gone = vec![false; o.len()];
+    for &(_, k) in weak.iter().take(all.len().saturating_sub(most)) {
+        (all[k].0..=all[k].1).filter(|i| between(*i)).for_each(|i| gone[i] = true);
+    }
+
+    let size = 2.0 * radius(bm);
+    let jump = interp(stars, &STARS, &JUMPS) * size;
+    let mut out: Vec<HitObject> = vec![];
+    let mut combo = false;
+    for (i, was) in o.iter().enumerate() {
+        combo |= was.new_combo;
+        if gone[i] {
+            continue;
+        }
+        let mut new = was.clone();
+        new.new_combo = std::mem::take(&mut combo);
+        // 間のノーツが抜けて、同じ所に2つ残ったら、先のほうをジャンプになる所へ動かす
+        let n = (i + 1..o.len()).find(|k| !gone[*k]).filter(|n| *n > i + 1);
+        if let Some(next) = n.map(|n| &o[n]).filter(|n| n.kind != Kind::Spinner)
+            && new.kind == Kind::Circle
+            && far(head(&new), head(next)) < 0.8 * size
+        {
+            (new.x, new.y) = aside(&out, head(next), jump, size);
+        }
+        out.push(new);
+    }
+    Beatmap { objects: out, ..bm.clone() }
+}
+
+/// next から jump だけ離れ、前のノーツからも同じくらい離れた所。
+fn aside(before: &[HitObject], next: P, jump: f64, size: f64) -> (i32, i32) {
+    let from = before.last().filter(|o| o.kind != Kind::Spinner).map(tail);
+    let mut best = (f64::MAX, next);
+    for k in 0..36 {
+        let a = k as f64 * std::f64::consts::TAU / 36.0;
+        let p = (next.0 + jump * a.cos(), next.1 + jump * a.sin());
+        let inside = (p.0.clamp(20.0, WIDTH - 20.0), p.1.clamp(20.0, HEIGHT - 20.0));
+        let mut cost = 3.0 * far(p, inside);
+        cost += from.map_or(0.0, |f| (far(f, inside) - jump).abs());
+        // 直前のノーツに半端に重ねない
+        for o in before.iter().rev().take(3) {
+            cost += (0.95 * size - far(head(o), inside)).max(0.0);
+        }
+        if cost < best.0 - 1e-9 {
+            best = (cost, inside);
+        }
+    }
+    (best.1.0.round() as i32, best.1.1.round() as i32)
+}
+
+/// 1/2 拍のジャンプの大きさの中央（ノーツの直径が 1）。数が少なくて決められなければ None
+pub fn jump(bm: &Beatmap) -> Option<f64> {
+    let mut all: Vec<f64> = bm
+        .objects
+        .windows(2)
+        .filter(|w| w.iter().all(|o| o.kind != Kind::Spinner))
+        .filter(|w| {
+            let beats = (w[1].time - w[0].end()) as f64 / bm.red_at(w[1].time as f64).beat_length;
+            (0.45..0.55).contains(&beats)
+        })
+        .map(|w| far(tail(&w[0]), head(&w[1])) / (2.0 * radius(bm)))
+        .collect();
+    all.sort_by(f64::total_cmp);
+    (all.len() >= 8).then(|| all[all.len() / 2])
+}
+
+/// 次のノーツを、わざと同じ所に重ねてあるかどうか
+fn stacked(bm: &Beatmap, i: usize) -> bool {
+    let (o, Some(next)) = (&bm.objects[i], bm.objects.get(i + 1)) else { return false };
+    let beats = (next.time - o.end()) as f64 / bm.red_at(next.time as f64).beat_length;
+    o.kind != Kind::Spinner && next.kind != Kind::Spinner && beats < 1.1 && far(tail(o), head(next)) < 6.0
+}
+
+/// 一緒に動かすノーツのまとまり。連打と、重ねてあるノーツは形を変えない。
+struct Group {
+    notes: std::ops::Range<usize>,
+    time: f64,
+    at: P,
+    /// 動かしてよい範囲
+    low: P,
+    high: P,
+}
+
+fn groups(bm: &Beatmap) -> Vec<Group> {
+    let o = &bm.objects;
+    let mut out = vec![];
+    let mut i = 0;
+    while i < o.len() {
+        let n = (i..o.len()).take_while(|k| runs_on(bm, *k) || stacked(bm, *k)).count() + 1;
+        let notes = i..i + n;
+        i += n;
+        if o[notes.start].kind == Kind::Spinner {
+            continue;
+        }
+        let at = o[notes.clone()].iter().map(head).fold((0.0, 0.0), |m, p| (m.0 + p.0, m.1 + p.1));
+        let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for p in o[notes.clone()].iter().flat_map(|o| match o.kind {
+            Kind::Slider => curve_path(o, 8.0),
+            _ => vec![head(o)],
+        }) {
+            (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
+        }
+        out.push(Group {
+            time: o[notes.start].time as f64,
+            at: (at.0 / n as f64, at.1 / n as f64),
+            // もともとはみ出しているものは、それ以上は出さない
+            low: ((-lo.0).min(0.0).ceil(), (-lo.1).min(0.0).ceil()),
+            high: ((WIDTH - hi.0).max(0.0).floor(), (HEIGHT - hi.1).max(0.0).floor()),
+            notes,
+        });
+    }
+    out
+}
+
+/// まとまりどうしの間を share 倍にする。大きな流れは残し、まわりの平均を中心に広げる。
+fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
+    let mut objects = bm.objects.clone();
+    for g in groups {
+        let near = groups.partition_point(|x| x.time <= g.time - AROUND)
+            ..groups.partition_point(|x| x.time < g.time + AROUND);
+        let (mut sum, mut all) = ((0.0, 0.0), 0.0);
+        for x in &groups[near] {
+            let w = 1.0 - (x.time - g.time).abs() / AROUND;
+            (sum, all) = ((sum.0 + w * x.at.0, sum.1 + w * x.at.1), all + w);
+        }
+        let by = |at: f64, sum: f64, lo: f64, hi: f64| {
+            ((share - 1.0) * (at - sum / all)).round().clamp(lo, hi) as i32
+        };
+        let (dx, dy) = (by(g.at.0, sum.0, g.low.0, g.high.0), by(g.at.1, sum.1, g.low.1, g.high.1));
+        for o in &mut objects[g.notes.clone()] {
+            (o.x, o.y) = (o.x + dx, o.y + dy);
+            o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+        }
+    }
+    Beatmap { objects, ..bm.clone() }
+}
+
+/// 幅の倍率をどこからどこまで試すか
+fn limits(bm: &Beatmap, stars: f64) -> (f64, f64) {
+    let Some(now) = jump(bm) else { return (0.85, 1.3) };
+    let human = interp(stars, &STARS, &JUMPS) / now.max(0.01);
+    let low = (SMALL * human).clamp(NARROW, ALWAYS);
+    (low, (LARGE * human).clamp(low.max(1.0), WIDE))
+}
+
+/// 打ちやすく整え、★を狙いに近づける。整えた譜面とその★を返す。
+pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> {
+    let mut best: Option<(Beatmap, f64)> = None;
+    for most in [BURSTS, CALM] {
+        let bm = thin(bm, stars, interp(stars, &STARS, &most), f);
+        let groups = groups(&bm);
+        let (mut low, mut high) = limits(&bm, stars);
+        // 端まで動かしても届かないことがあるので、先に両端を確かめる
+        for share in [low, high].into_iter().map(Some).chain([None; 6]) {
+            let (share, end) = share.map_or(((low + high) / 2.0, false), |s| (s, true));
+            let now = spread(&bm, &groups, share);
+            let got = check::stars(&now)?;
+            let miss = (got - stars).abs();
+            if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
+                best = Some((now, got));
+            }
+            if miss < 0.03 || end && (got > stars) == (share == low) {
+                break; // 合ったか、この先は離れるだけ
+            }
+            if !end {
+                if got > stars { high = share } else { low = share }
+            }
+        }
+        // まだ難しすぎるときだけ、連打をもっと減らす
+        if best.as_ref().is_some_and(|b| b.1 < stars + 0.1) {
+            break;
+        }
+    }
+    Ok(best.expect("1回は作る"))
+}
+
+/// 一部だけ作り直したものを、まわりの譜面に合わせて整える。jump はまわりのジャンプの大きさ。
+/// 短い範囲の★は当てにならないので、★ではなく幅をそろえる。
+pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
+    let bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    match (around, jump(&bm)) {
+        (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
+        _ => bm,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{click_song, extract};
+    use crate::osufile::TimingPoint;
+
+    const BEAT: f64 = 400.0;
+
+    fn sound() -> Features {
+        extract(&click_song(60_000.0 / BEAT, 0.0, 60.0))
+    }
+
+    /// 1/2 拍のジャンプに、毎拍の3連打を混ぜたもの。AIが作りがちな、小さなジャンプと多すぎる連打
+    fn busy(jump: f64) -> Beatmap {
+        let timing = vec![TimingPoint::red(0.0, BEAT, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.0, od: 8.0, slider_multiplier: 1.6, ..Default::default() };
+        let size = 2.0 * radius(&bm);
+        for k in 0..240 {
+            let side = if k % 2 == 0 { -0.5 } else { 0.5 } * jump * size;
+            let (x, y) = ((256.0 + side) as i32, 150 + (k / 8 % 4) * 30);
+            let t = 2000.0 + k as f64 * BEAT / 2.0;
+            bm.objects.push(HitObject { new_combo: k % 8 == 0, ..HitObject::circle(t as i32, x, y) });
+            if k % 2 == 0 {
+                bm.objects.push(HitObject::circle((t + BEAT / 4.0) as i32, x, y));
+            }
+        }
+        bm
+    }
+
+    #[test]
+    fn fewer_bursts_and_wider_jumps() {
+        let (old, f) = (busy(1.2), sound());
+        let stars = 4.6;
+        let (new, got) = smooth(&old, stars, &f).unwrap();
+        assert_eq!(got, check::stars(&new).unwrap());
+        let minutes = (old.objects.last().unwrap().time - old.objects[0].time) as f64 / 60_000.0;
+        assert!(bursts(&old).len() as f64 / minutes > 70.0);
+        assert!(bursts(&new).len() as f64 / minutes < 24.0, "{}", bursts(&new).len());
+        assert!(jump(&new).unwrap() > 1.15 * jump(&old).unwrap(), "{:?} {:?}", jump(&old), jump(&new));
+        // 1/2 拍のノーツは1つも減らず、時刻も変わらない
+        let times = |b: &Beatmap| -> Vec<i32> {
+            b.objects.iter().map(|o| o.time).filter(|t| t % (BEAT / 2.0) as i32 == 0).collect()
+        };
+        assert_eq!(times(&new), times(&old));
+        assert!(check::problems(&new, 60_000.0).is_empty());
+    }
+
+    #[test]
+    fn stacks_and_bursts_keep_their_shape() {
+        let mut old = busy(1.5);
+        // 連打を1つおきに減らして、あいだに広げる 1/2 拍ジャンプを作る
+        old.objects.retain(|o| (o.time - 2000) % (BEAT as i32 * 2) != 100);
+        // 1/2 拍後に同じ所へ重ねる
+        let k = old.objects.iter().rposition(|o| o.time % BEAT as i32 == 200).unwrap();
+        (old.objects[k].x, old.objects[k].y) = (old.objects[k - 1].x, old.objects[k - 1].y);
+        let new = spread(&old, &groups(&old), 1.5);
+        for i in 1..old.objects.len() {
+            let gap = |b: &Beatmap| far(head(&b.objects[i - 1]), head(&b.objects[i]));
+            if gap(&old) < 6.0 {
+                assert_eq!(gap(&new), gap(&old), "{i}");
+            }
+        }
+        assert!(jump(&new).unwrap() > 1.3 * jump(&old).unwrap(), "{:?} {:?}", jump(&old), jump(&new));
+    }
+
+    #[test]
+    fn part_takes_the_size_around_it() {
+        let (old, f) = (busy(1.2), sound());
+        let size = |around| jump(&match_to(&old, 4.6, around, &f)).unwrap();
+        assert!((size(Some(1.8)) - 1.8).abs() < 0.15, "{}", size(Some(1.8)));
+        // まわりのほうが小さくても縮めない
+        assert!((size(Some(0.5)) - size(None)).abs() < 1e-9);
+    }
+}

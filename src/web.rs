@@ -239,6 +239,7 @@ fn app(device: Device) -> Router {
         .route("/api/song/{id}/video/{map}", post(make_video))
         .route("/api/video/{token}", get(get_video))
         .route("/api/creator", post(set_creator))
+        .route("/api/song/{id}/level", post(set_level))
         .route("/api/skin", post(set_skin).delete(no_skin))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
@@ -418,6 +419,7 @@ fn song_json(s: &Session) -> Value {
         "segments": song.tempo.segments.iter().map(|g| [g.time * 1000.0, g.beat_length * 1000.0]).collect::<Vec<_>>(),
         "steady": song.tempo.steady,
         "kiai": song.kiai.iter().map(|k| [k.0 * 1000.0, k.1 * 1000.0]).collect::<Vec<_>>(),
+        "louder": round(p.louder, 1), "levels": project::levels_volume(),
         "wave": wave.iter().map(|v| round((v / top) as f64, 3)).collect::<Vec<_>>(),
     })
 }
@@ -626,41 +628,75 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
         let p = s.project.read().unwrap().clone();
         let (mut added, mut trouble, mut unsaved) = (vec![], vec![], None);
         let mut failed = None; // 1つ作れなかった遊び方は、残りも飛ばす
-        for (i, (opt, x)) in todo.into_iter().enumerate() {
+        let mut done = 0usize;
+        let mut iter = todo.into_iter().peekable();
+        while let Some((opt, x)) = iter.next() {
             if failed == Some(opt.mode) {
+                done += 1;
                 continue;
             }
-            let learned = opt.engine == Engine::Style;
-            let style = if learned { q.style.clone() } else { String::new() };
-            let opt = Options { style: if learned { load_style(&style)? } else { None }, ..opt };
-            let what = format!("{} ★{x}", opt.mode.label());
-            let head = format!("{what} を作っています（{}/{total}）", i + 1);
+            // 同じ遊び方・長押し設定の AI 譜面はまとめてGPUで計算して速くする
+            let mut batch = vec![(opt, x)];
+            if batch[0].0.engine == Engine::Ai {
+                while batch.len() < ai::model::MAX_BATCH
+                    && iter.peek().is_some_and(|(o, _)| {
+                        o.engine == Engine::Ai && o.mode == batch[0].0.mode && o.slider == batch[0].0.slider
+                    })
+                {
+                    batch.push(iter.next().unwrap());
+                }
+            }
+            let batch_n = batch.len();
+            let first = &batch[0].0;
+            let loaded = if first.engine == Engine::Style {
+                let s = q.style.clone();
+                (load_style(&s)?, s)
+            } else {
+                (None, String::new())
+            };
+            let batch: Vec<(Options, f64)> =
+                batch.into_iter().map(|(o, s)| (Options { style: loaded.0.clone(), ..o }, s)).collect();
+            let what = if batch_n == 1 {
+                format!("{} ★{}", batch[0].0.mode.label(), batch[0].1)
+            } else {
+                let stars = batch.iter().map(|b| format!("★{}", b.1)).collect::<Vec<_>>().join(" / ");
+                format!("{} {stars}", batch[0].0.mode.label())
+            };
+            let head = if batch_n == 1 {
+                format!("{what} を作っています（{}/{total}）", done + 1)
+            } else {
+                format!("{what} を作っています（{}〜{}/{total}）", done + 1, done + batch_n)
+            };
             tell(&head);
-            let made = match maker.make(&p, x, &opt, &|t| tell(&format!("{head} {t}"))) {
-                Ok(m) => m,
+            let mades = match maker.make_many(&p, &batch, &|t| tell(&format!("{head} {t}"))) {
+                Ok(ms) => ms,
                 // 途中で終わったときは、できた分を残す
                 Err(_) if maker.stop.load(Relaxed) && !added.is_empty() => break,
                 Err(e) if !added.is_empty() => {
                     trouble.push(format!("{what} は作れませんでした: {e:#}"));
                     // ルールなら、その★だけの事情かもしれない
-                    failed = (opt.engine == Engine::Ai).then_some(opt.mode).or(failed);
+                    failed = (batch[0].0.engine == Engine::Ai).then_some(batch[0].0.mode).or(failed);
+                    done += batch_n;
                     continue;
                 }
                 Err(e) => return Err(e),
             };
+            done += batch_n;
             let mut maps = s.maps.lock().unwrap();
             if added.is_empty() {
                 // 拍が違う譜面は1つのセットに混ぜられない
                 maps.retain(|m| !q.replace && p.fits(&m.made.beatmap));
             }
-            let mut id = fastrand::u32(..);
-            while maps.iter().any(|m| m.id == id) {
-                id = fastrand::u32(..);
+            for (made, (opt, _)) in mades.into_iter().zip(batch) {
+                let mut id = fastrand::u32(..);
+                while maps.iter().any(|m| m.id == id) {
+                    id = fastrand::u32(..);
+                }
+                added.push(id);
+                maps.push(Entry { id, made, opt: Options { style: None, ..opt }, style: loaded.1.clone() });
             }
-            added.push(id);
-            maps.push(Entry { id, made, opt: Options { style: None, ..opt }, style });
             maps.sort_by(|a, b| a.opt.mode.cmp(&b.opt.mode).then(a.made.stars.total_cmp(&b.made.stars)));
-            // 何分もかけたものを失わないよう、1つできるたびに残す
+            // 何分もかけたものを失わないよう、できあがるたびに残す
             unsaved = s.save(&maps).err().map(|e| format!("{e:#}"));
         }
         trouble.extend(unsaved);
@@ -747,6 +783,27 @@ async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> R
 #[derive(Deserialize)]
 struct Creator {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct Level {
+    on: bool,
+}
+
+/// 音量をそろえるかどうかを変え、この曲の音源も作り直す。
+async fn set_level(State(app): Shared, Url(id): Url<String>, Json(q): Json<Level>) -> Reply {
+    let s = app.session(&id).await?;
+    let work = move || {
+        let mut p = s.project.read().unwrap().clone();
+        p.set_level(&store::source_of(&s.id)?, q.on)?;
+        project::set_levels_volume(q.on)?;
+        {
+            let mut now = s.project.write().unwrap();
+            (now.audio, now.louder) = (p.audio, p.louder);
+        }
+        Ok(song_json(&s))
+    };
+    Ok(Json(aside(work).await?))
 }
 
 /// 譜面の作者名を覚える。どの曲にも使う。

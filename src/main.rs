@@ -145,6 +145,9 @@ struct Make {
     /// 譜面の作者名。次からも使う
     #[arg(long)]
     creator: Option<String>,
+    /// 曲の音量を自動でそろえない
+    #[arg(long)]
+    keep_volume: bool,
     /// 背景の画像。省略すると、曲に埋め込まれた画像
     #[arg(long)]
     background: Option<PathBuf>,
@@ -168,6 +171,12 @@ fn make(a: Make) -> Result<()> {
     }
     let hints = Hints { bpm: a.bpm, offset_ms: a.offset, div: a.div.and_then(|d| d.parse().ok()) };
     let mut p = Project::open(&a.audio, hints)?;
+    if a.keep_volume && p.louder != 0.0 {
+        p.set_level(&a.audio, false)?;
+    }
+    if p.louder != 0.0 {
+        println!("曲の音量を {:+.1}dB 変えました（--keep-volume で元のまま）", p.louder);
+    }
     let s = &mut p.song;
     s.title = a.title.unwrap_or_else(|| s.title.clone());
     s.artist = a.artist.unwrap_or_else(|| s.artist.clone());
@@ -212,27 +221,40 @@ fn make(a: Make) -> Result<()> {
     let mut made = vec![];
     let show = a.verbose || engine == Engine::Ai;
     let mut told = None;
-    for (opt, x) in todo {
+    let mut iter = todo.into_iter().peekable();
+    while let Some((opt, x)) = iter.next() {
         if engine == Engine::Ai && opt.engine != Engine::Ai && told != Some(opt.mode) {
             let n = Ruleset::of(opt.mode).name();
             println!("{n} 用のAIがまだ無いので、ルールで作ります（mapforge ai-setup {n} で入れられます）");
             told = Some(opt.mode);
         }
-        let m = maker.make(&p, x, &opt, &|s| {
+        let mut batch = vec![(opt, x)];
+        if batch[0].0.engine == Engine::Ai {
+            while batch.len() < ai::model::MAX_BATCH
+                && iter.peek().is_some_and(|(o, _)| {
+                    o.engine == Engine::Ai && o.mode == batch[0].0.mode && o.slider == batch[0].0.slider
+                })
+            {
+                batch.push(iter.next().unwrap());
+            }
+        }
+        let mades = maker.make_many(&p, &batch, &|s| {
             if show {
                 println!("  {s}");
             }
         })?;
-        let b = &m.beatmap;
-        println!(
-            "[{}] ★{:.2}（目標 {x}） {} ノーツ  最大 {:.0}pp 相当",
-            b.version,
-            m.stars,
-            b.objects.len(),
-            check::max_pp(b)?
-        );
-        m.issues.iter().take(5).for_each(|i| println!("  注意: {i}"));
-        made.push(m);
+        for (m, (_, x)) in mades.into_iter().zip(batch) {
+            let b = &m.beatmap;
+            println!(
+                "[{}] ★{:.2}（目標 {x}） {} ノーツ  最大 {:.0}pp 相当",
+                b.version,
+                m.stars,
+                b.objects.len(),
+                check::max_pp(b)?
+            );
+            m.issues.iter().take(5).for_each(|i| println!("  注意: {i}"));
+            made.push(m);
+        }
     }
     let (name, bytes) = p.package(&made)?;
     let to = if a.out.extension().is_some_and(|e| e == "osz") { a.out } else { a.out.join(name) };

@@ -1,6 +1,7 @@
 //! C: 公開AIモデル Mapperatorinator V32 (MIT) で譜面を作る。
 
 pub mod decode;
+mod flow;
 pub mod gpu;
 mod mania;
 pub mod mel;
@@ -19,7 +20,9 @@ use crate::analysis::{FPS, Features};
 use crate::audio::Audio;
 use crate::check;
 use crate::generate::{Made, Options, Song, quiet_limit, set_breaks, timing_shell};
+use crate::math::interp;
 use crate::osufile::{Beatmap, HitObject, Kind, Mode};
+pub use flow::jump;
 pub use model::{Device, Model};
 pub use tokens::Ruleset;
 
@@ -58,6 +61,8 @@ const MAX_ASK: f64 = 8.0;
 /// osu!mania は同時押しを減らして、catch は横の動きを狭めて★を下げられるので、その分だけ難しめに作らせる
 const LIFT: f64 = 0.25;
 const LIFT_CATCH: f64 = 0.5;
+/// osu! はジャンプを広げて★を上げられるので、その分だけやさしめに作らせる（上がる★の実測から）
+const LIFT_STD: f64 = -0.3;
 
 /// 曲中では、無音がこれだけ (秒) 続いたらノーツを置かない。短い「止め」は曲の一部とみなす
 const REST: f64 = 1.0;
@@ -68,8 +73,9 @@ const MIN_SPIN: i32 = 500;
 pub enum Job {
     /// 曲全体。AIは★をきっちり守らないので、先に一部を試作して指示を合わせる
     Whole,
-    /// start..end (ms) の前後だけ。ask は曲全体を作ったときの指示 (`Made::ask`)
-    Part { start: i32, end: i32, ask: f64 },
+    /// start..end (ms) の前後だけ。ask は曲全体を作ったときの指示 (`Made::ask`)、
+    /// jump はそのジャンプの大きさ (`jump`)
+    Part { start: i32, end: i32, ask: f64, jump: Option<f64> },
 }
 
 /// 同じ曲で分かった (指示, 結果の★)。ほかの難易度を作るとき、試作の代わりにする。
@@ -117,6 +123,159 @@ impl Known {
     }
 }
 
+fn lift_for(song: &Song, stars: f64, mode: Mode) -> f64 {
+    match mode {
+        Mode::Mania(_) => LIFT,
+        Mode::Catch => LIFT_CATCH,
+        // 遅い曲ややさしい譜面では、広げても★があまり上がらない
+        Mode::Std => {
+            let beat = song.tempo.segments.iter().map(|s| s.beat_length).fold(f64::MAX, f64::min);
+            LIFT_STD * interp(beat, &[0.36, 0.5], &[1.0, 0.4]) * interp(stars, &[2.5, 4.0], &[0.5, 1.0])
+        }
+        Mode::Taiko => 0.0,
+    }
+}
+
+fn eased_log(mode: Mode, raw: f64, got: f64, log: &dyn Fn(&str)) {
+    if got < raw || mode == Mode::Std && got != raw {
+        let how = match mode {
+            Mode::Std => "ジャンプの幅と短い連打の数を整えて",
+            Mode::Catch => "横の動きを狭めて",
+            _ => "同時押しを減らして",
+        };
+        log(&format!("★{raw:.2} だったので、{how} ★{got:.2} にしました"));
+    }
+}
+
+fn rounded_ask(tried: &[(f64, f64)], aim: f64, lift: f64) -> f64 {
+    let ask = next_ask(tried, aim);
+    if lift > 0.0 { (ask * 2.0).round() / 2.0 } else { ask }
+}
+
+/// 同じ曲・同じ遊び方・同じ長押し設定の複数の難易度を、GPU でまとめて作る。
+/// 1件だけ・CPU のときは `make_map_knowing` と同じ。
+pub fn make_maps_knowing(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    items: &[(Options, f64)],
+    known: &mut Known,
+    log: &dyn Fn(&str),
+) -> Result<Vec<Made>> {
+    if !model.on_gpu() || items.len() <= 1 {
+        return items
+            .iter()
+            .map(|(opt, stars)| make_map_knowing(model, song, audio, *stars, opt, Job::Whole, known, log))
+            .collect();
+    }
+    let first_opt = &items[0].0;
+    let mode = first_opt.mode;
+    debug_assert!(items.iter().all(|(o, _)| o.mode == mode && o.slider == first_opt.slider));
+    let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
+    let stop = model.stop.clone();
+
+    // まだこの曲の傾向が分からない長い曲は、最初の1つで試作して全体を合わせる
+    if let Some(range) = trial
+        && known
+            .of(song, first_opt)
+            .near(items[0].1.clamp(1.0, 9.0) + lift_for(song, items[0].1, mode))
+            .is_empty()
+    {
+        let stars0 = items[0].1.clamp(1.0, 9.0);
+        let lift0 = lift_for(song, stars0, mode);
+        let aim0 = stars0 + lift0;
+        let mut ask = rounded_ask(&[], aim0, lift0);
+        let mut tried = vec![];
+        for _ in 0..TRIES {
+            let (_, raw) = attempt(model, song, audio, stars0, ask, first_opt, Some(range), &|p| {
+                log(&format!("AIで難しさを合わせています {p}%"))
+            })?;
+            let est = raw / TRIAL_SHARE;
+            tried.push((ask, est));
+            let next = rounded_ask(&tried, aim0, lift0);
+            let settled = (est - aim0).abs() < CLOSE || (next - ask).abs() < 0.3;
+            ask = next;
+            if settled {
+                break;
+            }
+        }
+        tried.iter().for_each(|t| known.add(t.0, t.1));
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(model::MAX_BATCH) {
+        if stop.load(Relaxed) {
+            bail!("中止しました");
+        }
+        let specs: Vec<(Options, f64, f64, f64)> = chunk
+            .iter()
+            .map(|(opt, s)| {
+                let stars = s.clamp(1.0, 9.0);
+                let lift = lift_for(song, stars, mode);
+                let aim = stars + lift;
+                let ask = rounded_ask(&known.of(song, opt).near(aim), aim, lift);
+                (opt.clone(), stars, ask, lift)
+            })
+            .collect();
+        let n = specs.len();
+        let batch_got = attempt_batch(model, song, audio, &specs, &|p| {
+            log(&format!("AIで生成中（{n}譜面まとめて） {p}%"))
+        })?;
+        for ((made, raw), (opt, stars, ask, _lift)) in batch_got.into_iter().zip(specs) {
+            known.of(song, &opt).add(ask, raw);
+            eased_log(mode, raw, made.stars, log);
+            let need_retry = (opt.careful && (made.stars - stars).abs() >= CAREFUL_CLOSE)
+                || (trial.is_none() && (made.stars - stars).abs() >= CLOSE);
+            if !need_retry || stop.load(Relaxed) {
+                out.push(made);
+                continue;
+            }
+            // 外れたものだけ、これまでの結果を使って作り直す
+            let max_tries = if opt.careful { CAREFUL_TRIES - 1 } else { 1 };
+            let close = if opt.careful { CAREFUL_CLOSE } else { CLOSE };
+            let mut tried = vec![(ask, raw)];
+            let mut best = (made, 0usize);
+            let mut next = next_ask(&tried, stars + lift_for(song, stars, mode));
+            let mut cur_ask = ask;
+            for k in 0..max_tries {
+                let stuck = (next - cur_ask).abs() < if opt.careful { 0.05 } else { 0.3 };
+                if stuck && (!opt.careful || (best.0.stars - stars).abs() > 1.0) {
+                    break;
+                }
+                log(&format!("★{:.2} でした。★{stars} に近づくよう作り直します", best.0.stars));
+                let retry_opt = Options { seed: opt.seed.wrapping_add((k + 1) as u64), ..opt.clone() };
+                let got = attempt(model, song, audio, stars, next, &retry_opt, None, &|p| {
+                    log(&format!("AIで生成中（{}回目） {p}%", k + 2))
+                });
+                let (m2, raw2) = match got {
+                    Ok(v) => v,
+                    Err(_) if stop.load(Relaxed) => break,
+                    Err(e) => {
+                        log(&format!("作り直しに失敗しました: {e:#}"));
+                        break;
+                    }
+                };
+                known.of(song, &opt).add(next, raw2);
+                tried.push((next, raw2));
+                eased_log(mode, raw2, m2.stars, log);
+                if (m2.stars - stars).abs() < (best.0.stars - stars).abs() {
+                    best = (m2, k + 1);
+                }
+                cur_ask = next;
+                next = next_ask(&tried, stars + lift_for(song, stars, mode));
+                if (best.0.stars - stars).abs() < close {
+                    break;
+                }
+            }
+            if best.1 > 0 {
+                log(&format!("{}回目の ★{:.2} を使います", best.1 + 1, best.0.stars));
+            }
+            out.push(best.0);
+        }
+    }
+    Ok(out)
+}
+
 /// 拍はこちらから渡し、ノーツだけをAIに作らせる。
 pub fn make_map(
     model: &mut Model,
@@ -149,16 +308,16 @@ pub fn make_map_knowing(
         let opt = Options { seed, ..opt.clone() };
         attempt(model, song, audio, stars, ask, &opt, range, &|p| log(&format!("{what}{on} {p}%")))
     };
-    if let Job::Part { start, end, ask } = job {
-        return Ok(run(ask, opt.seed, Some((start, end)), "AIで作り直し中")?.0);
+    if let Job::Part { start, end, ask, jump } = job {
+        let mut made = run(ask, opt.seed, Some((start, end)), "AIで作り直し中")?.0;
+        if opt.mode == Mode::Std {
+            made.beatmap = flow::match_to(&made.beatmap, stars, jump, &song.features);
+        }
+        return Ok(made);
     }
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
-    let lift = match opt.mode {
-        Mode::Mania(_) => LIFT,
-        Mode::Catch => LIFT_CATCH,
-        _ => 0.0,
-    };
+    let lift = lift_for(song, stars, opt.mode);
     let plan = Plan { stars, lift, trial: trial.is_some(), careful: opt.careful };
     plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
@@ -169,14 +328,7 @@ pub fn make_map_knowing(
             let nth = if opt.careful || k > 0 { format!("（{}回目）", k + 1) } else { String::new() };
             let (made, raw) = run(t.ask, opt.seed.wrapping_add(k as u64), None, &format!("AIで生成中{nth}"))?;
             let got = made.stars;
-            if got < raw {
-                let how = if opt.mode == Mode::Catch {
-                    "横の動きを狭めて"
-                } else {
-                    "同時押しを減らして"
-                };
-                log(&format!("★{raw:.2} だったので、{how} ★{got:.2} にしました"));
-            }
+            eased_log(opt.mode, raw, got, log);
             Ok((made, raw, got))
         }
     })
@@ -191,7 +343,7 @@ struct Try {
 /// 狙いの★に近いものを作る段取り。
 struct Plan {
     stars: f64,
-    /// AIには、狙いよりこれだけ高く作らせる
+    /// AIには、狙いよりこれだけ高く（負なら低く）作らせる
     lift: f64,
     /// 先に一部を試作する
     trial: bool,
@@ -304,6 +456,128 @@ fn game(mode: Mode, holds: Option<f64>, shell: &Beatmap) -> tokens::Game {
     }
 }
 
+/// 複数の難易度をまとめて1回ずつ作る。specs は (Options, 目標★, AIへの指示★, lift)。
+fn attempt_batch(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    specs: &[(Options, f64, f64, f64)],
+    tell: &dyn Fn(usize),
+) -> Result<Vec<(Made, f64)>> {
+    let song_length = audio.len() as f64 * 1000.0 / decode::RATE as f64;
+    let shells: Vec<Beatmap> = specs
+        .iter()
+        .map(|(opt, stars, _, _)| {
+            let mut sh = timing_shell(song, *stars, opt);
+            sh.timing.retain(|p| p.uninherited);
+            sh
+        })
+        .collect();
+    let orders: Vec<tokens::Order> = specs
+        .iter()
+        .zip(&shells)
+        .map(|((opt, _, ask, _), sh)| tokens::Order {
+            stars: *ask,
+            year: 2022,
+            hitsounds: true,
+            game: game(opt.mode, opt.slider, sh),
+            song_length,
+        })
+        .collect();
+    let reds: Vec<_> = shells[0].timing.iter().map(|p| (p.time, p.beat_length, p.meter)).collect();
+    let timing = decode::timing_track(orders[0].vocab(), &reds, song_length);
+    let silent = silences(song);
+    let windows = decode::windows(audio.len(), None);
+    let mut rngs: Vec<_> = specs.iter().map(|(opt, _, _, _)| fastrand::Rng::with_seed(opt.seed)).collect();
+    let mut told = 0;
+    let all_events = decode::run_batch(&orders, &timing, &windows, |i, prompts, rules| {
+        if model.stop.load(Relaxed) {
+            bail!("中止しました");
+        }
+        let n = prompts.len();
+        let mut sinces = vec![None; n];
+        let mut guards: Vec<_> = specs
+            .iter()
+            .zip(prompts)
+            .map(|((opt, _, _, _), p)| opt.mode.keys().map(|k| mania::Guard::new(k, p)))
+            .collect();
+        let refs: Vec<&[i64]> = prompts.iter().map(Vec::as_slice).collect();
+        let got =
+            model.write_batch(&audio[windows[i].sample.min(audio.len())..], &refs, rules, |b, logits| {
+                if let Some(g) = &guards[b] {
+                    g.apply(logits);
+                    mania::keep_to_the_beat(logits);
+                }
+                rules.apply(logits, sinces[b], decode::TEMPERATURE);
+                let t = decode::sample(logits, decode::TOP_P, &mut rngs[b]);
+                if let Some(g) = &mut guards[b] {
+                    g.saw(t);
+                }
+                if tokens::TIME.contains(&t) {
+                    sinces[b] = Some(t);
+                }
+                t
+            });
+        let percent = (i + 1) * 100 / windows.len();
+        if percent / 5 > told {
+            told = percent / 5;
+            tell(percent);
+        }
+        got
+    })?;
+    all_events
+        .into_iter()
+        .zip(specs)
+        .zip(shells)
+        .map(|((events, (opt, stars, ask, _)), shell)| {
+            finish_map(shell, &events, song, *stars, *ask, opt, None, &silent)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_map(
+    shell: Beatmap,
+    events: &[tokens::Event],
+    song: &Song,
+    stars: f64,
+    ask: f64,
+    opt: &Options,
+    range: Option<(i32, i32)>,
+    silent: &[(f64, f64)],
+) -> Result<(Made, f64)> {
+    let mut bm = post::assemble(&shell, events, &song.kiai);
+    let placed = !bm.objects.is_empty();
+    let empty = range.is_some_and(|r| silent.iter().any(|s| s.0 <= r.0 as f64 && r.1 as f64 <= s.1));
+    clear_silence(&mut bm, silent, song.features.duration * 1000.0);
+    // 一部の作り直しでは、無音だったので何も残らない、ということもある
+    if bm.objects.is_empty() && !(empty || placed && range.is_some()) {
+        bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
+    }
+    set_breaks(&mut bm);
+    if opt.mode.keys().is_some() {
+        crate::mania::even_scroll(&mut bm);
+    }
+    let raw = check::stars(&bm)?;
+    let mut got = raw;
+    let eased = match opt.mode {
+        _ if range.is_some() => None,
+        Mode::Std => Some(flow::smooth(&bm, stars, &song.features)?),
+        Mode::Catch => crate::catch::ease(&bm, stars)?,
+        _ => crate::mania::ease(&bm, stars, &song.features)?,
+    };
+    if let Some((eased, stars)) = eased {
+        (bm, got) = (eased, stars);
+    }
+    let mut issues = check::problems(&bm, song.features.duration * 1000.0);
+    // 狙いどおりとは限らないので、結果で名付ける
+    bm.version = opt.mode.level(got);
+    if range.is_none() && (got - stars).abs() > 0.7 {
+        issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
+    }
+    Ok((Made { stars: got, target: stars, beatmap: bm, issues, borrowed: 0.0, ask }, raw))
+}
+
 /// 1回作る。仕上げたものと、仕上げる前の★を返す。
 #[allow(clippy::too_many_arguments)]
 fn attempt(
@@ -361,34 +635,7 @@ fn attempt(
         }
         got
     })?;
-    let mut bm = post::assemble(&shell, &events, &song.kiai);
-    let placed = !bm.objects.is_empty();
-    clear_silence(&mut bm, &silent, song.features.duration * 1000.0);
-    // 一部の作り直しでは、無音だったので何も残らない、ということもある
-    if bm.objects.is_empty() && !(empty || placed && range.is_some()) {
-        bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
-    }
-    set_breaks(&mut bm);
-    if opt.mode.keys().is_some() {
-        crate::mania::even_scroll(&mut bm);
-    }
-    let raw = check::stars(&bm)?;
-    let mut got = raw;
-    let eased = match opt.mode {
-        _ if range.is_some() => None,
-        Mode::Catch => crate::catch::ease(&bm, stars)?,
-        _ => crate::mania::ease(&bm, stars, &song.features)?,
-    };
-    if let Some((eased, stars)) = eased {
-        (bm, got) = (eased, stars);
-    }
-    let mut issues = check::problems(&bm, song.features.duration * 1000.0);
-    // 狙いどおりとは限らないので、結果で名付ける
-    bm.version = opt.mode.level(got);
-    if range.is_none() && (got - stars).abs() > 0.7 {
-        issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
-    }
-    Ok((Made { stars: got, target: stars, beatmap: bm, issues, borrowed: 0.0, ask }, raw))
+    finish_map(shell, &events, song, stars, ask, opt, range, &silent)
 }
 
 /// 音のない所 (ms)。曲の前後と、曲中の長い無音。どこからを無音とするかはルール版と同じ。

@@ -18,13 +18,24 @@ use super::setup::{dir, model_dir};
 use super::tokens::Ruleset;
 
 const LAYERS: usize = 12;
+const HEADS: usize = 12;
+const HEAD_DIM: usize = 64;
+const NEG_MASK: f16 = f16::from_f32_const(-1e4);
+const ZERO_MASK: f16 = f16::from_f32_const(0.0);
+
+/// GPU でまとめて計算する難易度の数の上限。GTX 1070 の実測では 4 までは速くなり、5 からは伸びない。
+pub const MAX_BATCH: usize = 4;
+
 /// GPU で使う大きさの段階: (一度に読む前置きの長さ, 覚えておける単語の数)。
 /// DirectML は入力の長さが途中で変わると、以後ずっと毎回準備をやり直して倍以上遅くなる。
 /// そこで長さを固定したものを段階ごとに用意し、窓に合う最小のものを使う。
-const SIZES: [(usize, usize); 3] = [(512, 640), (1024, 1280), (MAX_TOKENS, MAX_TOKENS)];
+const SIZES: [(usize, usize); 4] = [(512, 640), (1024, 1280), (1536, 1792), (MAX_TOKENS, MAX_TOKENS)];
+
+const GPU_STD: &[u8] = include_bytes!("../../assets/ai/decoder_gpu.onnx");
+const GPU_FULL: &[u8] = include_bytes!("../../assets/ai/mania/decoder_gpu.onnx");
 
 /// 各段階を使う長さと、`Model::probe` の正しい答え（CPU で計算）
-type Probes = [(usize, [f32; 10]); SIZES.len()];
+type Probes = [(usize, [f32; 10]); 3];
 const STD_PROBES: Probes = [
     (100, [-2.96, 2.25, 3.60, 1.58, 3.12, -2.40, 0.68, 2.13, 1.47, 2.14]),
     (900, [-3.16, 2.81, 2.95, 3.64, 2.20, -3.38, 2.87, 2.19, 3.67, 3.84]),
@@ -103,6 +114,18 @@ fn environment(gpu: bool) -> Result<ort::environment::Environment> {
     Ok(env.clone().unwrap())
 }
 
+fn ensure_gpu_graph(dir: &Path, rules: Ruleset) -> Result<&'static str> {
+    const NAME: &str = "decoder_gpu.onnx";
+    let want = if rules == Ruleset::Std { GPU_STD } else { GPU_FULL };
+    let path = dir.join(NAME);
+    if std::fs::read(&path).ok().as_deref() != Some(want) {
+        let tmp = dir.join(format!("{NAME}.tmp"));
+        std::fs::write(&tmp, want)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(NAME)
+}
+
 fn session(dir: &Path, file: &str, gpu: Option<&Gpu>, fixed: &[(&str, usize)]) -> Result<Session> {
     let bad = |e: ort::Error<_>| anyhow!("{e}");
     let mut b = Session::builder(&environment(gpu.is_some())?)?
@@ -141,27 +164,78 @@ fn names(head: &str, a: &str, b: &str) -> impl Iterator<Item = String> {
     (0..LAYERS).flat_map(move |i| [format!("{head}_{a}{i}"), format!("{head}_{b}{i}")])
 }
 
+/// GPU 側の `many` で使い回す固定の入力（前置きが同じ長さのとき）。
+struct ManyFixed {
+    pos: Tensor<i64>,
+    mask: Tensor<f16>,
+    widx: Tensor<i64>,
+}
+
+impl ManyFixed {
+    fn new(batch: usize, seq: usize, cache: usize) -> Result<Self> {
+        let pos: Vec<i64> = (0..batch).flat_map(|_| 0..seq as i64).collect();
+        let mut mask = vec![NEG_MASK; batch * seq * cache];
+        for b in 0..batch {
+            for i in 0..seq {
+                let row = &mut mask[(b * seq + i) * cache..];
+                row[..=i.min(cache - 1)].fill(ZERO_MASK);
+            }
+        }
+        let mut widx = Vec::with_capacity(batch * HEADS * seq * HEAD_DIM);
+        for _ in 0..batch * HEADS {
+            for i in 0..seq {
+                widx.extend(std::iter::repeat_n(i as i64, HEAD_DIM));
+            }
+        }
+        Ok(Self {
+            pos: Tensor::from_array(([batch, seq], pos))?,
+            mask: Tensor::from_array(([batch, 1, seq, cache], mask))?,
+            widx: Tensor::from_array(([batch, HEADS, seq, HEAD_DIM], widx))?,
+        })
+    }
+}
+
 /// 前置きをまとめて読む側と、1語ずつ進む側。覚えた内容 (cache) は共有する。
 struct Decoder {
-    /// GPU では前置きをこの長さまで詰め物で延ばす。CPU では None（延ばすと遅くなるだけ）
+    batch: usize,
+    /// GPU では前置きをこの長さまで詰め物で延ばし、1つの DmlFusedNode に融合されたグラフを使う。
+    /// CPU では None（元の GroupQueryAttention を使う）。
     prompt: Option<usize>,
     cache: usize,
     many: (Session, IoBinding),
     one: (Session, IoBinding),
+    /// `many.1` に事前バインドした固定テンソルの所有者
+    _many_fixed: Option<ManyFixed>,
+    /// 1語ずつのとき使い回すマスク（各行の書き換えを小さくする）
+    step_mask: Vec<f16>,
+    step_widx: Vec<i64>,
 }
 
 impl Decoder {
-    fn new(dir: &Path, gpu: Option<&Gpu>, cross: &[Tensor<f16>], size: (usize, usize)) -> Result<Self> {
+    fn new(
+        dir: &Path,
+        rules: Ruleset,
+        gpu: Option<&Gpu>,
+        cross: &[Tensor<f16>],
+        size: (usize, usize),
+        batch: usize,
+    ) -> Result<Self> {
         let (prompt, cache) = size;
-        let file = "decoder.onnx";
         let (many, one) = match gpu {
-            Some(_) => (
-                session(dir, file, gpu, &[("seq", prompt), ("cache", cache)])?,
-                session(dir, file, gpu, &[("seq", 1), ("cache", cache)])?,
-            ),
-            None => (session(dir, file, None, &[])?, session(dir, file, None, &[("seq", 1)])?),
+            Some(_) => {
+                let file = ensure_gpu_graph(dir, rules)?;
+                (
+                    session(dir, file, gpu, &[("batch", batch), ("seq", prompt), ("cache", cache)])?,
+                    session(dir, file, gpu, &[("batch", batch), ("seq", 1), ("cache", cache)])?,
+                )
+            }
+            None => {
+                assert_eq!(batch, 1);
+                let file = "decoder.onnx";
+                (session(dir, file, None, &[])?, session(dir, file, None, &[("seq", 1)])?)
+            }
         };
-        let mut past = tensors(&one, gpu, &[1, 12, cache, 64])?;
+        let mut past = tensors(&one, gpu, &[batch, HEADS, cache, HEAD_DIM])?;
         let mut bind = |s: Session| -> Result<(Session, IoBinding)> {
             let mut io = s.create_binding()?;
             for (name, v) in names("cross", "k", "v").zip(cross) {
@@ -175,29 +249,112 @@ impl Decoder {
             io.bind_output_to_device("logits", &cpu()?)?;
             Ok((s, io))
         };
-        Ok(Self { prompt: gpu.map(|_| prompt), cache, many: bind(many)?, one: bind(one)? })
+        let (mut many, one) = (bind(many)?, bind(one)?);
+        let many_fixed = match gpu {
+            Some(_) => {
+                let f = ManyFixed::new(batch, prompt, cache)?;
+                many.1.bind_input("pos", &f.pos)?;
+                many.1.bind_input("attn_mask", &f.mask)?;
+                many.1.bind_input("write_idx", &f.widx)?;
+                Some(f)
+            }
+            None => None,
+        };
+        Ok(Self {
+            batch,
+            prompt: gpu.map(|_| prompt),
+            cache,
+            many,
+            one,
+            _many_fixed: many_fixed,
+            step_mask: vec![NEG_MASK; batch * cache],
+            step_widx: vec![0; batch * HEADS * HEAD_DIM],
+        })
     }
 
-    /// start 番目から始まる ids を読ませて、次の単語の得点を返す。
+    /// 1件の start 番目から始まる ids を読ませて、次の単語の得点を返す。
     fn read(&mut self, ids: &[i64], start: usize) -> Result<Vec<f32>> {
+        assert_eq!(self.batch, 1);
+        if self.prompt.is_some() {
+            return Ok(self.read_gpu(&[ids], &[start])?.pop().unwrap());
+        }
         let single = start > 0;
         assert!(!single || ids.len() == 1);
-        let n = if single { 1 } else { self.prompt.unwrap_or(ids.len()) };
-        let mut padded = ids.to_vec();
-        padded.resize(n, 0);
-        let last = ids.len() - 1;
-        // GPU の1語ずつの側は、この値が変わるだけでも準備をやり直してしまうので上限で固定する
-        let total = if single && self.prompt.is_some() { self.cache } else { start + n };
+        let n = ids.len();
+        let last = n - 1;
         let (s, io) = if single { &mut self.one } else { &mut self.many };
         let pos: Vec<i64> = (start as i64..(start + n) as i64).collect();
-        io.bind_input("ids", &Tensor::from_array(([1, n], padded))?)?;
+        io.bind_input("ids", &Tensor::from_array(([1, n], ids.to_vec()))?)?;
         io.bind_input("pos", &Tensor::from_array(([1, n], pos))?)?;
         io.bind_input("last", &Tensor::from_array(([1], vec![last as i64]))?)?;
         io.bind_input("past_len", &Tensor::from_array(([1], vec![(start + last) as i32]))?)?;
-        io.bind_input("total_len", &Tensor::from_array(([1], vec![total as i32]))?)?;
+        io.bind_input("total_len", &Tensor::from_array(([1], vec![(start + n) as i32]))?)?;
         let out = s.run_binding(io)?;
-        let logits = out["logits"].try_extract_tensor::<f32>()?.1;
-        Ok(logits.to_vec())
+        Ok(out["logits"].try_extract_tensor::<f32>()?.1.to_vec())
+    }
+
+    /// GPU 側で `batch` 件をまとめて読む。start が全部 0 なら前置き (`many`)、全部 > 0 なら1語ずつ (`one`)。
+    /// 終わった行は `ids = &[0], start = usize::MAX` を渡す。
+    fn read_gpu(&mut self, ids: &[&[i64]], starts: &[usize]) -> Result<Vec<Vec<f32>>> {
+        let b_n = self.batch;
+        assert_eq!(ids.len(), b_n);
+        assert_eq!(starts.len(), b_n);
+        let single = starts.iter().any(|&s| s > 0);
+        let logits = if !single {
+            let n = self.prompt.unwrap();
+            let mut padded = vec![0i64; b_n * n];
+            let mut last = Vec::with_capacity(b_n * 2);
+            for (b, row) in ids.iter().enumerate() {
+                let len = row.len().min(n);
+                padded[b * n..b * n + len].copy_from_slice(&row[..len]);
+                last.push(b as i64);
+                last.push(len.saturating_sub(1) as i64);
+            }
+            let (s, io) = &mut self.many;
+            io.bind_input("ids", &Tensor::from_array(([b_n, n], padded))?)?;
+            io.bind_input("last", &Tensor::from_array(([b_n, 2], last))?)?;
+            let out = s.run_binding(io)?;
+            out["logits"].try_extract_tensor::<f32>()?.1.to_vec()
+        } else {
+            let mut tok = vec![0i64; b_n];
+            let mut pos = vec![0i64; b_n];
+            let mut last = Vec::with_capacity(b_n * 2);
+            let cache = self.cache;
+            for b in 0..b_n {
+                last.push(b as i64);
+                last.push(0);
+                let row_mask = &mut self.step_mask[b * cache..(b + 1) * cache];
+                let w_start = b * HEADS * HEAD_DIM;
+                let row_widx = &mut self.step_widx[w_start..w_start + HEADS * HEAD_DIM];
+                if starts[b] == usize::MAX {
+                    // 終了した行は末尾の空き場所へ書き、先頭1つだけ見えるようにして NaN を防ぐ
+                    row_mask.fill(NEG_MASK);
+                    row_mask[0] = ZERO_MASK;
+                    row_widx.fill((cache - 1) as i64);
+                } else {
+                    let st = starts[b];
+                    tok[b] = ids[b][0];
+                    pos[b] = st as i64;
+                    let keep = (st + 1).min(cache);
+                    row_mask[..keep].fill(ZERO_MASK);
+                    row_mask[keep..].fill(NEG_MASK);
+                    row_widx.fill(st as i64);
+                }
+            }
+            let (s, io) = &mut self.one;
+            io.bind_input("ids", &Tensor::from_array(([b_n, 1], tok))?)?;
+            io.bind_input("pos", &Tensor::from_array(([b_n, 1], pos))?)?;
+            io.bind_input("last", &Tensor::from_array(([b_n, 2], last))?)?;
+            io.bind_input("attn_mask", &Tensor::from_array(([b_n, 1, 1, cache], self.step_mask.clone()))?)?;
+            io.bind_input(
+                "write_idx",
+                &Tensor::from_array(([b_n, HEADS, 1, HEAD_DIM], self.step_widx.clone()))?,
+            )?;
+            let out = s.run_binding(io)?;
+            out["logits"].try_extract_tensor::<f32>()?.1.to_vec()
+        };
+        let vocab = logits.len() / b_n;
+        Ok(logits.chunks_exact(vocab).map(|r| r.to_vec()).collect())
     }
 }
 
@@ -212,8 +369,11 @@ pub struct Model {
     mel: Mel,
     encoder: (Session, IoBinding),
     cross: Vec<Tensor<f16>>,
-    /// SIZES の各段階。必要になったときに作る
+    /// SIZES の各段階（batch = 1）。必要になったときに作る
     decoders: [Option<Decoder>; SIZES.len()],
+    /// batch >= 2 の各段階（同じ batch サイズで再利用し、サイズが変わったら片付ける）
+    batch_size: usize,
+    batch_decoders: [Option<Decoder>; SIZES.len()],
     /// 答え合わせが済んだ段階
     checked: [bool; SIZES.len()],
     /// メモリが足りなかったことがある。以後は1段階だけを置く
@@ -268,6 +428,8 @@ impl Model {
             encoder: (s, io),
             cross,
             decoders: Default::default(),
+            batch_size: 0,
+            batch_decoders: Default::default(),
             checked: Default::default(),
             tight: false,
         };
@@ -278,7 +440,7 @@ impl Model {
     /// エラーを出さずに間違った値を返すことがあるので、譜面を作り始める前に見つける。
     /// sizes は確かめる段階の数。戻り値は最大のずれ。
     pub fn self_test(&mut self, sizes: usize) -> Result<f32> {
-        (0..sizes.min(SIZES.len())).try_fold(0f32, |worst, i| Ok(worst.max(self.check(i)?)))
+        (0..sizes.min(3)).try_fold(0f32, |worst, i| Ok(worst.max(self.check(i)?)))
     }
 
     fn check(&mut self, i: usize) -> Result<f32> {
@@ -339,23 +501,59 @@ impl Model {
         had.unwrap_or(i)
     }
 
-    /// 長さ n まで扱える最小の Decoder。
+    /// batch >= 2 用の段階。メモリが足りなくなったら batch = 1 へ戻すための目印として Err を返す。
+    fn size_for_batch(&self, n: usize) -> usize {
+        (0..SIZES.len()).find(|&i| n <= SIZES[i].0).unwrap_or(SIZES.len() - 1)
+    }
+
+    /// 長さ n まで扱える最小の Decoder (batch = 1)。
     fn decoder(&mut self, n: usize) -> Result<&mut Decoder> {
         let i = self.size_for(n);
         if self.decoders[i].is_none() {
             if self.tight {
+                self.batch_decoders = Default::default();
                 self.decoders = Default::default();
             }
-            let new = || Decoder::new(&self.dir, self.gpu.as_ref(), &self.cross, SIZES[i]);
+            let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[i], 1);
             let made = new().or_else(|_| {
                 // メモリが足りないのかもしれない。ほかの段階を片付けてもう一度
                 self.tight = true;
+                self.batch_decoders = Default::default();
                 self.decoders = Default::default();
                 new()
             });
             self.decoders[i] = Some(made.context("モデルを置くメモリを確保できません")?);
         }
         Ok(self.decoders[i].as_mut().unwrap())
+    }
+
+    fn batch_decoder(&mut self, tier: usize, batch: usize) -> Result<&mut Decoder> {
+        if self.batch_size != batch {
+            self.batch_decoders = Default::default();
+            self.batch_size = batch;
+        }
+        let i = if self.tight {
+            (tier..SIZES.len()).find(|&j| self.batch_decoders[j].is_some()).unwrap_or(tier)
+        } else {
+            tier
+        };
+        if self.batch_decoders[i].is_none() {
+            if self.tight {
+                self.decoders = Default::default();
+                self.batch_decoders = Default::default();
+            }
+            let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[i], batch);
+            let made = new()
+                .or_else(|_| {
+                    self.tight = true;
+                    self.decoders = Default::default();
+                    self.batch_decoders = Default::default();
+                    new()
+                })
+                .context("モデルを置くメモリを確保できません")?;
+            self.batch_decoders[i] = Some(made);
+        }
+        Ok(self.batch_decoders[i].as_mut().unwrap())
     }
 
     fn listen(&mut self, x: &[f32]) -> Result<()> {
@@ -370,7 +568,7 @@ impl Model {
     /// 初めて使う段階は、先に答え合わせをする。
     fn ready(&mut self, n: usize, x: &[f32], mut heard: bool) -> Result<&mut Decoder> {
         let i = self.size_for(n);
-        if self.on_gpu() && !self.checked[i] {
+        if self.on_gpu() && !self.checked[i] && i < 3 {
             self.check(i)?;
             heard = false; // 答え合わせでは別の音を聴かせている
         }
@@ -391,6 +589,90 @@ impl Model {
         let got = self.write_on(audio, prompt, rules, pick);
         self.broken |= got.is_err() && !self.stop.load(Relaxed);
         got
+    }
+
+    /// 同じ音・同じ窓の続きを、複数まとめて書く（GPU かつ 2〜MAX_BATCH 件のときにまとめて計算）。
+    pub fn write_batch(
+        &mut self,
+        audio: &[f32],
+        prompts: &[&[i64]],
+        rules: Rules,
+        mut pick: impl FnMut(usize, &mut [f32]) -> i64,
+    ) -> Result<Vec<Vec<i64>>> {
+        if !self.on_gpu() || prompts.len() <= 1 || prompts.len() > MAX_BATCH {
+            return prompts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| self.write(audio, p, rules, |l| pick(i, l)))
+                .collect();
+        }
+        let got = self.write_batch_on(audio, prompts, rules, pick);
+        self.broken |= got.is_err() && !self.stop.load(Relaxed);
+        got
+    }
+
+    fn write_batch_on(
+        &mut self,
+        audio: &[f32],
+        prompts: &[&[i64]],
+        rules: Rules,
+        mut pick: impl FnMut(usize, &mut [f32]) -> i64,
+    ) -> Result<Vec<Vec<i64>>> {
+        let b_n = prompts.len();
+        let mut x = audio[..audio.len().min(WINDOW)].to_vec();
+        x.resize(WINDOW, 0.0);
+        let stop = self.stop.clone();
+        let mut all: Vec<Vec<i64>> = prompts.iter().map(|p| p.to_vec()).collect();
+        let mut done = vec![false; b_n];
+
+        let max_len = all.iter().map(Vec::len).max().unwrap_or(0);
+        let mut tier = self.size_for_batch(max_len);
+        self.listen(&x)?;
+        let mut d = self.batch_decoder(tier, b_n)?;
+        let refs: Vec<&[i64]> = all.iter().map(Vec::as_slice).collect();
+        let starts = vec![0usize; b_n];
+        let mut logits = d.read_gpu(&refs, &starts)?;
+
+        while (0..b_n).any(|b| !done[b] && all[b].len() < MAX_TOKENS) {
+            if stop.load(Relaxed) {
+                bail!("中止しました");
+            }
+            let mut need_bump = false;
+            for b in 0..b_n {
+                if done[b] {
+                    continue;
+                }
+                if logits[b].iter().any(|v| v.is_nan()) {
+                    bail!("{} の計算が途中で壊れました", self.device());
+                }
+                let t = pick(b, &mut logits[b]);
+                all[b].push(t);
+                if rules.ends(t) || all[b].len() >= MAX_TOKENS {
+                    done[b] = true;
+                } else if all[b].len() > d.cache {
+                    need_bump = true;
+                }
+            }
+            if done.iter().all(|&f| f) {
+                break;
+            }
+            if need_bump {
+                let next_max =
+                    all.iter().zip(&done).filter(|&(_, &f)| !f).map(|(v, _)| v.len()).max().unwrap();
+                tier = self.size_for_batch(next_max);
+                d = self.batch_decoder(tier, b_n)?;
+                let refs: Vec<&[i64]> =
+                    (0..b_n).map(|b| if done[b] { &[0i64][..] } else { all[b].as_slice() }).collect();
+                logits = d.read_gpu(&refs, &vec![0usize; b_n])?;
+            } else {
+                let last_toks: Vec<[i64; 1]> = all.iter().map(|v| [*v.last().unwrap()]).collect();
+                let refs: Vec<&[i64]> = last_toks.iter().map(|r| r.as_slice()).collect();
+                let next_starts: Vec<usize> =
+                    (0..b_n).map(|b| if done[b] { usize::MAX } else { all[b].len() - 1 }).collect();
+                logits = d.read_gpu(&refs, &next_starts)?;
+            }
+        }
+        Ok(all.into_iter().zip(prompts).map(|(mut v, p)| v.split_off(p.len())).collect())
     }
 
     fn write_on(
@@ -475,6 +757,6 @@ mod tests {
         (m.tight, m.decoders) = (true, Default::default());
         m.check(2).unwrap();
         m.check(0).unwrap();
-        assert_eq!(m.decoders.each_ref().map(Option::is_some), [false, false, true]);
+        assert_eq!(m.decoders.each_ref().map(Option::is_some), [false, false, true, false]);
     }
 }

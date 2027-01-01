@@ -16,6 +16,8 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{StandardTag, StandardVisualKey, Visual};
 
+use crate::loudness;
+
 pub struct Audio {
     pub rate: u32,
     pub channels: Vec<Vec<f32>>,
@@ -201,12 +203,13 @@ impl Audio {
         resample(&m, self.rate, rate)
     }
 
-    /// osu! が読める音声ファイルの (名前, 中身)。mp3 と ogg は手を加えず、他は ogg にする。
-    pub fn for_osu(&self, src: &Path) -> Result<(String, Vec<u8>)> {
-        if let Some(ext) = self.as_is {
+    /// osu! が読める音声ファイルの (名前, 中身)。音量を louder (dB) 変える。
+    /// 変えないなら mp3 と ogg は手を加えず、他は ogg にする。
+    pub fn for_osu(&self, src: &Path, louder: f64) -> Result<(String, Vec<u8>)> {
+        if let Some(ext) = self.as_is.filter(|_| louder == 0.0) {
             return Ok((format!("audio.{ext}"), std::fs::read(src)?));
         }
-        let ch: Vec<Vec<f32>> =
+        let mut ch: Vec<Vec<f32>> =
             self.channels
                 .iter()
                 .take(2)
@@ -215,6 +218,9 @@ impl Audio {
                 })
                 .collect();
         let rate = if self.rate == 48000 { 48000 } else { 44100 };
+        if louder != 0.0 {
+            loudness::apply(&mut ch, rate, louder);
+        }
         let mut out = vec![];
         let mut enc = vorbis_rs::VorbisEncoderBuilder::new(
             NonZeroU32::new(rate).unwrap(),
@@ -420,7 +426,7 @@ mod tests {
         }
         write_wav(&dir.join("a.wav"), 44100, &x);
         let a = decode(&dir.join("a.wav")).unwrap();
-        let (name, ogg) = a.for_osu(&dir.join("a.wav")).unwrap();
+        let (name, ogg) = a.for_osu(&dir.join("a.wav"), 0.0).unwrap();
         assert_eq!(name, "audio.ogg");
         std::fs::write(dir.join("b.ogg"), ogg).unwrap();
         let b = decode(&dir.join("b.ogg")).unwrap();

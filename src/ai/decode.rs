@@ -178,6 +178,42 @@ pub fn run(
     Ok(map.events)
 }
 
+/// 複数の難易度（同じ曲・同じ窓）を同時に進める。
+/// write は (窓の番号, 各難易度の前置き, 決まり) から、各難易度の続きの単語の列を返す。
+pub fn run_batch(
+    orders: &[Order],
+    timing: &Track,
+    windows: &[Window],
+    mut write: impl FnMut(usize, &[Vec<i64>], Rules) -> Result<Vec<Vec<i64>>>,
+) -> Result<Vec<Vec<Event>>> {
+    let n = orders.len();
+    let mut maps = vec![Track::default(); n];
+    for (i, w) in windows.iter().enumerate() {
+        let rules = Rules { first: i == 0, last: i + 1 == windows.len() };
+        let prompts: Vec<Vec<i64>> =
+            (0..n).map(|b| orders[b].prompt(timing, &maps[b], w.time, WIDTH, MAX_TOKENS)).collect();
+        let gots = write(i, &prompts, rules)?;
+        for (b, mut got) in gots.into_iter().enumerate() {
+            while got.last().is_some_and(|t| *t == EOS || *t == MAP_EOS) {
+                got.pop();
+            }
+            if got.last().is_some_and(|t| TIME.contains(t) && rules.ends(*t)) {
+                got.pop();
+            }
+            maps[b].events.extend(got.iter().filter_map(|t| orders[b].vocab().decode(*t, w.time)));
+            maps[b].fill_times((w.time + WIDTH) as f64);
+            if !rules.last {
+                maps[b].cut_after(w.time as f64 + LOOKAHEAD_FROM);
+            }
+        }
+    }
+    for (b, map) in maps.iter_mut().enumerate() {
+        map.times.clear();
+        map.fill_times(orders[b].song_length);
+    }
+    Ok(maps.into_iter().map(|m| m.events).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

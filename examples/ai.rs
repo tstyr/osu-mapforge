@@ -32,6 +32,7 @@ fn main() -> Result<()> {
                         start: 60000,
                         end: 100000,
                         ask: a.parse().unwrap(),
+                        jump: None,
                     }),
                     &log,
                 )?;
@@ -65,11 +66,35 @@ fn main() -> Result<()> {
                         &x,
                         ask,
                         &opt,
-                        ai::Job::Part { start, end, ask },
+                        ai::Job::Part { start, end, ask, jump: None },
                         &|_| {},
                     )?;
                     println!("T {f} {ask} {:.2} {}", made.stars, made.beatmap.objects.len());
                 }
+            }
+            Ok(())
+        }
+        "batch" => {
+            let (song, audio) = Song::load(Path::new(&a[1]), Hints::default())?;
+            let x = ai::listen_track(&audio);
+            let t = Instant::now();
+            let mut m = Model::open(Ruleset::Std, device, &log)?;
+            log(&format!("起動 {:.1}秒", t.elapsed().as_secs_f32()));
+            let items: Vec<(Options, f64)> =
+                a[2].split(',').map(|s| (Options::default(), s.parse::<f64>().unwrap())).collect();
+            let t = Instant::now();
+            let mades = ai::make_maps_knowing(&mut m, &song, &x, &items, &mut ai::Known::default(), &log)?;
+            println!("BATCH {}譜面 合計 {:.1}秒", mades.len(), t.elapsed().as_secs_f32());
+            for made in mades {
+                let b = &made.beatmap;
+                println!(
+                    "★{:.2} (指示 {:.2}) → {:.2}  {}個  {:?}",
+                    made.target,
+                    made.ask,
+                    made.stars,
+                    b.objects.len(),
+                    made.issues
+                );
             }
             Ok(())
         }

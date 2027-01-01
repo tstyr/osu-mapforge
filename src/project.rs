@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::ai::{self, Device, Job, Known, Model, Ruleset};
+use crate::audio;
 use crate::background;
 use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
+use crate::loudness;
 use crate::osufile::{Beatmap, Mode, TimingPoint, pack_osz, safe_name};
 use crate::paths;
 
@@ -44,27 +46,52 @@ pub fn set_creator(name: &str) -> Result<()> {
     fs::write(creator_file(), name.trim()).context("作者名を保存できませんでした")
 }
 
+fn volume_file() -> PathBuf {
+    paths::home().join("volume.txt")
+}
+
+/// 曲の音量を自動でそろえるかどうか。どの曲にも使う。
+pub fn levels_volume() -> bool {
+    fs::read_to_string(volume_file()).map_or(true, |s| s.trim() != "off")
+}
+
+pub fn set_levels_volume(on: bool) -> Result<()> {
+    fs::create_dir_all(paths::home())?;
+    fs::write(volume_file(), if on { "on" } else { "off" }).context("音量の設定を保存できませんでした")
+}
+
+type Asset = Arc<(String, Vec<u8>)>;
+
 #[derive(Clone)]
 pub struct Project {
     pub song: Song,
     /// .osz に入れる音源の名前と中身
-    pub audio: Arc<(String, Vec<u8>)>,
+    pub audio: Asset,
+    /// 音源の音量を元から変えた量 (dB)
+    pub louder: f64,
     /// 背景画像の名前と中身
-    pub background: Option<Arc<(String, Vec<u8>)>>,
+    pub background: Option<Asset>,
     /// AIに聴かせる音
     listen: Arc<Vec<f32>>,
+}
+
+fn levelled(a: &audio::Audio, path: &Path, on: bool) -> Result<(Asset, f64)> {
+    let by = if on { loudness::gain(&a.channels, a.rate) } else { 0.0 };
+    Ok((Arc::new(a.for_osu(path, by)?), by))
 }
 
 impl Project {
     pub fn open(path: &Path, hints: Hints) -> Result<Self> {
         let (song, a) = Song::load(path, hints)?;
         let background = a.cover.as_deref().and_then(|c| background::prepare(c).ok()).map(Arc::new);
-        Ok(Self {
-            song,
-            audio: Arc::new(a.for_osu(path)?),
-            background,
-            listen: Arc::new(ai::listen_track(&a)),
-        })
+        let (audio, louder) = levelled(&a, path, levels_volume())?;
+        Ok(Self { song, audio, louder, background, listen: Arc::new(ai::listen_track(&a)) })
+    }
+
+    /// .osz に入れる音源を、元のファイルから作り直す。
+    pub fn set_level(&mut self, source: &Path, on: bool) -> Result<()> {
+        (self.audio, self.louder) = levelled(&audio::decode(source)?, source, on)?;
+        Ok(())
     }
 
     /// いまの拍で作った譜面か。拍を変える前の譜面とは、つないだり混ぜたりできない。
@@ -155,12 +182,12 @@ impl Maker {
     }
 
     /// AIに作らせる。GPUの計算が途中で失敗したら、CPUで最初からやり直す。
-    fn with_ai(
+    fn with_ai<T>(
         &mut self,
         rules: Ruleset,
         log: &dyn Fn(&str),
-        mut run: impl FnMut(&mut Model) -> Result<Made>,
-    ) -> Result<Made> {
+        mut run: impl FnMut(&mut Model) -> Result<T>,
+    ) -> Result<T> {
         let m = self.model(rules, self.device, log)?;
         let e = match run(m) {
             Err(e) if m.broken => e,
@@ -197,6 +224,27 @@ impl Maker {
         Ok(self.model.as_mut().unwrap())
     }
 
+    /// 同じ遊び方・長押し設定の AI 譜面を複数まとめて作る（GPU では並列に計算して速くする）。
+    pub fn make_many(
+        &mut self,
+        p: &Project,
+        items: &[(Options, f64)],
+        log: &dyn Fn(&str),
+    ) -> Result<Vec<Made>> {
+        if self.stop.load(Relaxed) {
+            bail!("中止しました");
+        }
+        if items.len() == 1 {
+            return Ok(vec![self.make(p, items[0].1, &items[0].0, log)?]);
+        }
+        let rules = Ruleset::of(items[0].0.mode);
+        let mut known = std::mem::take(&mut self.known);
+        let made = self
+            .with_ai(rules, log, |m| ai::make_maps_knowing(m, &p.song, &p.listen, items, &mut known, log));
+        self.known = known;
+        made
+    }
+
     pub fn make(&mut self, p: &Project, stars: f64, opt: &Options, log: &dyn Fn(&str)) -> Result<Made> {
         if self.stop.load(Relaxed) {
             bail!("中止しました");
@@ -228,7 +276,7 @@ impl Maker {
         }
         let new = if opt.engine == Engine::Ai {
             self.with_ai(Ruleset::of(opt.mode), log, |m| {
-                let job = Job::Part { start, end, ask: old.ask };
+                let job = Job::Part { start, end, ask: old.ask, jump: ai::jump(&old.beatmap) };
                 ai::make_map(m, &p.song, &p.listen, old.target, opt, job, log)
             })?
         } else {
@@ -304,7 +352,7 @@ mod tests {
 
         // GPU のせいでない失敗（やめた、ノーツが無いなど）では、やり直さない
         k.rest();
-        assert!(k.with_ai(Ruleset::Std, &|_| {}, |_| Err(anyhow!("中止しました"))).is_err());
+        assert!(k.with_ai(Ruleset::Std, &|_| {}, |_| Err::<Made, _>(anyhow!("中止しました"))).is_err());
         assert!(k.model.as_ref().unwrap().on_gpu());
 
         // 途中で壊れても、できたものがあればそれを返し、壊れたモデルは捨てる

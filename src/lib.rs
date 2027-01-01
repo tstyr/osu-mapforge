@@ -7,6 +7,7 @@ pub mod background;
 pub mod catch;
 pub mod check;
 pub mod generate;
+pub mod loudness;
 pub mod mania;
 mod math;
 pub mod npz;
