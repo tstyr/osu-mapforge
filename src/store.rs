@@ -148,7 +148,11 @@ pub fn set_background(id: &str, p: &Project) -> Result<()> {
 pub fn load(id: &str) -> Result<(Project, Vec<Entry>)> {
     let d = dir(id)?;
     let s: Saved<Vec<Entry>> = serde_json::from_slice(&fs::read(d.join(INDEX))?)
-        .context("保存した内容を読めませんでした（新しい版の mapforge で作ったものかもしれません）")?;
+        .context("前に保存した内容を読めませんでした。「前の続き」の × で消すと、作り直せます")?;
+    ensure!(
+        s.version <= VERSION,
+        "この曲は新しい版の mapforge で作ったものです。mapforge を更新してください"
+    );
     let mut p = Project::open(&source(&d)?, Hints::default())?;
     let song = &mut p.song;
     (song.title, song.artist) = (s.title, s.artist);
@@ -193,7 +197,10 @@ fn all() -> Vec<Found> {
 
 pub fn list() -> Vec<Value> {
     let brief = |(_, id, s): Found| {
-        let s = s?;
+        // 読めないものも、消せるように見せる
+        let Some(s) = s else {
+            return has(&id).then(|| json!({ "id": id, "title": "読めない曲", "artist": "保存した内容が壊れています", "stars": [] }));
+        };
         let stars: Vec<f64> = s.maps.iter().map(|m| m.made.stars).collect();
         Some(json!({ "id": id, "title": s.title, "artist": s.artist, "stars": stars }))
     };
