@@ -169,6 +169,7 @@ fn attempt(
         got
     })?;
     let mut bm = post::assemble(&shell, &events, &song.kiai);
+    bm.objects.retain(|o| o.end() as f64 <= song.features.duration * 1000.0); // 曲の外まで置くことがある
     if bm.objects.is_empty() {
         bail!("AIがノーツを1つも置きませんでした。★か曲の範囲を変えてみてください");
     }
