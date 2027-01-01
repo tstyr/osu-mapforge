@@ -119,8 +119,7 @@ mod tests {
         ev.extend([Event::time(5405), sustain(4096)]);
         ev.extend(events(&[(6000, Kind::DendenEnd), (20_300, Kind::Drumroll), (20_900, Kind::DrumrollEnd)]));
         let bm = assemble(&shell(), &ev, &[]);
-        let want =
-            [(400, Circle, 400), (800, Slider, 4000), (4400, Spinner, 6000), (20_300, Slider, 20_900)];
+        let want = [(400, Circle, 400), (800, Slider, 4000), (4400, Spinner, 6000), (20_300, Slider, 20_900)];
         assert_eq!(spans(&bm), want);
         assert_eq!(check::problems(&bm, 60_000.0), [""; 0]);
         assert!(bm.objects.iter().all(|o| (o.hitsound, o.sample) == (6, (2, 3))));

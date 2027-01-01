@@ -526,8 +526,8 @@ mod tests {
     #[test]
     fn follows_tempo_changes_and_swing() {
         let mut s = drums();
-        let first = s.tempo.segments[0].clone();
-        let mut next = first.clone();
+        let first = s.tempo.segments[0];
+        let mut next = first;
         (next.time, next.beat_length) = (first.time + 64.0 * first.beat_length, 0.25);
         s.tempo.segments = vec![first, next];
         for (div, stars) in [(4, 2.0), (4, 4.5), (3, 2.3), (3, 4.0)] {
