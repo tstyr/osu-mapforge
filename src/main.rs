@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -6,8 +6,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mapforge::ai::{self, Device};
 use mapforge::generate::{Engine, Hints, Options, PRESETS};
 use mapforge::project::{Maker, Project};
-use mapforge::style::Style;
 use mapforge::roman::romanize;
+use mapforge::style::Style;
 use mapforge::{background, check, paths, video, web};
 
 /// 好きな曲から osu! の譜面を作る。何も付けずに起動すると、ブラウザの画面が開きます。
@@ -31,7 +31,7 @@ enum Cmd {
         on: Where,
     },
     /// 曲から .osz を作る
-    Make(Make),
+    Make(Box<Make>),
     /// 好きな譜面 (.osz / .osu / フォルダ) を手本にする。省略すると、入っている osu! の譜面を使う
     Learn {
         paths: Vec<PathBuf>,
@@ -53,6 +53,9 @@ enum Cmd {
         osz: PathBuf,
         /// 難易度名。1つしか入っていなければ省略できる
         version: Option<String>,
+        /// 使うスキン (.osk)。省略すると、画面で選んだもの
+        #[arg(long)]
+        skin: Option<PathBuf>,
         /// 出力先の .mp4。省略すると .osz の隣
         #[arg(long)]
         out: Option<PathBuf>,
@@ -148,8 +151,7 @@ fn make(a: Make) -> Result<()> {
     s.title_ascii = a.title_ascii.unwrap_or_else(|| romanize(&s.title));
     s.artist_ascii = a.artist_ascii.unwrap_or_else(|| romanize(&s.artist));
     if let Some(f) = a.background {
-        let raw = std::fs::read(&f).with_context(|| format!("{} を読めません", f.display()))?;
-        p.background = Some(Arc::new(background::prepare(&raw)?));
+        p.background = Some(Arc::new(background::prepare(&read(&f)?)?));
     }
     let t = &p.song.tempo;
     println!(
@@ -171,7 +173,8 @@ fn make(a: Make) -> Result<()> {
             println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
         }
     }
-    let opt = Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
+    let opt =
+        Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
     let stars = if a.stars.is_empty() { PRESETS.map(|p| p.1).to_vec() } else { a.stars };
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
@@ -203,8 +206,16 @@ fn make(a: Make) -> Result<()> {
     Ok(())
 }
 
-fn video(osz: PathBuf, version: Option<String>, out: Option<PathBuf>) -> Result<()> {
-    let bytes = std::fs::read(&osz).with_context(|| format!("{} を読めません", osz.display()))?;
+fn read(f: &Path) -> Result<Vec<u8>> {
+    std::fs::read(f).with_context(|| format!("{} を読めません", f.display()))
+}
+
+fn video(osz: PathBuf, version: Option<String>, skin: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
+    let bytes = read(&osz)?;
+    let skin = match skin {
+        Some(f) => Some(read(&f)?),
+        None => video::skin()?,
+    };
     let version = match (version, video::versions(&bytes)?) {
         (Some(v), _) => v,
         (None, mut all) if all.len() == 1 => all.remove(0),
@@ -218,7 +229,7 @@ fn video(osz: PathBuf, version: Option<String>, out: Option<PathBuf>) -> Result<
     if !video::ready() {
         video::setup(&stop, &say)?;
     }
-    video::render(&bytes, &version, &out, &stop, &say)?;
+    video::render(&bytes, &version, skin.as_deref(), &out, &stop, &say)?;
     println!("完成: {}", out.display());
     Ok(())
 }
@@ -229,7 +240,7 @@ fn main() {
         match Cli::parse().cmd {
             None => web::serve(7270, true, Device::Auto),
             Some(Cmd::Ui { port, no_open, on }) => web::serve(port, !no_open, on.device()),
-            Some(Cmd::Make(a)) => make(a),
+            Some(Cmd::Make(a)) => make(*a),
             Some(Cmd::Learn { mut paths, name }) => {
                 let given = !paths.is_empty();
                 if !given {
@@ -248,7 +259,7 @@ fn main() {
                 println!("{} 譜面 / {} ノーツを「{name}」として覚えました", s.maps(), s.len());
                 Ok(())
             }
-            Some(Cmd::Video { osz, version, out }) => video(osz, version, out),
+            Some(Cmd::Video { osz, version, skin, out }) => video(osz, version, skin, out),
             Some(Cmd::AiSetup) => ai::setup::setup(&Default::default(), &say),
             Some(Cmd::AiTest { on }) => {
                 anyhow::ensure!(ai::setup::ready(), "先に mapforge ai-setup を実行してください");

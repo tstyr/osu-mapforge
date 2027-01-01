@@ -78,7 +78,7 @@
       </div>
       <div class="stars" id="stars" role="group" aria-label="難易度"></div>
       <label class="slide" id="densityRow">ノーツの量<input id="density" type="range" min="0.6" max="1.5" step="0.05" value="1"><output id="densityOut">標準</output></label>
-      <label class="check" id="carefulRow"><input type="checkbox" id="careful"><span>★が狙いに近くなるまで作り直す（最大で3倍の時間）</span></label>
+      <label class="check" id="carefulRow"><input type="checkbox" id="careful"><span>★が狙いに近くなるまで作り直す（最大4回、その分長くかかる）</span></label>
       <div class="actions"><button type="button" class="go" id="make">譜面を作る</button><button type="button" id="remake" hidden>全部入れ替える</button></div>
     </fieldset>
     <p class="error" id="error" role="alert" hidden></p>
@@ -109,6 +109,17 @@
     <p class="hint" id="learnText" role="status" hidden></p>
     <p class="hint" id="songsRow" hidden>osu! に入っている曲からまとめて覚えることもできます。<button type="button" id="songsGo">osu! の譜面から覚える</button></p>
     <div class="row end"><button type="button" id="learnCancel">やめる</button><button class="go" id="learnGo">覚えさせる</button></div>
+  </form>
+</dialog>
+<dialog id="shoot">
+  <form method="dialog" id="shootForm">
+    <h2>オートの動画を保存する</h2>
+    <p id="shootWhat"></p>
+    <div class="row">スキン: <b id="skinName"></b></div>
+    <div class="row"><button type="button" id="skinPick">スキンを選ぶ (.osk)</button><button type="button" id="skinClear" hidden>元に戻す</button><input type="file" id="skinFile" accept=".osk" aria-label="スキンのファイル" hidden></div>
+    <p class="hint" id="toolNote">最初の1回だけ、動画を作る道具（danser、約35MB）をダウンロードします。</p>
+    <p class="error" id="skinError" role="alert" hidden></p>
+    <div class="row end"><button type="button" id="shootCancel">やめる</button><button class="go" id="shootGo">動画を作る</button></div>
   </form>
 </dialog>
 <script src="/app.js"></script>

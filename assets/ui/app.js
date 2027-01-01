@@ -350,9 +350,21 @@ $("get").onclick = () => during("まとめています", async () => {
 });
 function save(url, name = "") { const a = document.createElement("a"); a.href = url; a.download = name; a.click(); }
 $("video").onclick = () => {
-  if (!videoReady && !confirm("最初の1回だけ、動画を作る道具（danser、約35MB）をダウンロードします。よろしいですか？")) return;
-  long(async () => { try { save(`/api/video/${(await wait(await post(`/api/song/${song.id}/video/${maps[cur].id}`, {}))).video}`); } finally { await status(); } });
+  const m = maps[cur]; $("shootWhat").textContent = `${m.name} ★${m.stars.toFixed(2)}、720p・60fps。3分の曲で1〜2分かかります。`;
+  $("toolNote").hidden = videoReady; $("skinError").hidden = true; $("shoot").showModal();
 };
+$("shootCancel").onclick = () => $("shoot").close();
+$("shootForm").onsubmit = () => long(async () => {
+  try { save(`/api/video/${(await wait(await post(`/api/song/${song.id}/video/${maps[cur].id}`, {}))).video}`); } finally { await status(); }
+});
+async function setSkin(opt) {
+  $("skinError").hidden = true; $("shootGo").disabled = true;
+  try { await api("/api/skin", opt); await status(); } catch (e) { $("skinError").textContent = e.message; $("skinError").hidden = false; }
+  $("shootGo").disabled = false;
+}
+$("skinPick").onclick = () => $("skinFile").click();
+$("skinFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) setSkin({ method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: f }); };
+$("skinClear").onclick = () => setSkin({ method: "DELETE" });
 $("redo").onclick = () => long(async () => {
   maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { map: maps[cur].id, start: sel[0], end: sel[1] }))); listMaps();
 });
@@ -378,7 +390,7 @@ function setStyles(list, pick) {
 }
 async function status() {
   const s = await api("/api/status");
-  aiReady = s.ai; videoReady = s.video; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }

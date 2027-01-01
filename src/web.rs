@@ -238,6 +238,7 @@ fn app(device: Device) -> Router {
         .route("/api/song/{id}/osz", post(osz))
         .route("/api/song/{id}/video/{map}", post(make_video))
         .route("/api/video/{token}", get(get_video))
+        .route("/api/skin", post(set_skin).delete(no_skin))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -257,6 +258,7 @@ async fn status(State(app): Shared) -> Json<Value> {
         "gpu": gpu.map(|g| &g.name),
         "styles": style_names(),
         "video": video::ready(),
+        "skin": video::skin_name(),
         "songs": !paths::osu_songs().is_empty(),
     }))
 }
@@ -285,6 +287,11 @@ async fn job(State(app): Shared, Url(id): Url<String>) -> Reply {
         Some(Ok(v)) => json!({ "text": text, "done": true, "result": v }),
         Some(Err(e)) => json!({ "text": text, "done": true, "error": format!("{e:#}") }),
     }))
+}
+
+/// 送られてきたファイルの名前。
+fn file_name(head: &HeaderMap, or: &str) -> String {
+    head.get("x-filename").and_then(|v| v.to_str().ok()).map_or(or.into(), unquote)
 }
 
 /// X-Filename は encodeURIComponent された名前。
@@ -320,7 +327,7 @@ impl Drop for Temp {
 }
 
 async fn upload(State(app): Shared, head: HeaderMap, body: Bytes) -> Reply {
-    let name = head.get("x-filename").and_then(|v| v.to_str().ok()).map_or("song".into(), unquote);
+    let name = file_name(&head, "song");
     let me = app.clone();
     app.start(move |_, tell| {
         let id = store::id_of(&body);
@@ -675,12 +682,23 @@ async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> R
         }
         maker.rest(); // 動画づくりに GPU のメモリを空ける
         *me.video.lock().unwrap() = None;
-        video::render(&osz, &version, &video_file(), &maker.stop, tell)?;
+        let skin = video::skin()?;
+        video::render(&osz, &version, skin.as_deref(), &video_file(), &maker.stop, tell)?;
         let token = new_id();
         let name = name.trim_end_matches(".osz");
         *me.video.lock().unwrap() = Some((token.clone(), format!("{name} [{}].mp4", safe_name(&version))));
         Ok(json!({ "video": token }))
     })
+}
+
+/// 動画に使うスキンを覚える。
+async fn set_skin(head: HeaderMap, body: Bytes) -> Reply {
+    let name = file_name(&head, "skin");
+    Ok(Json(aside(move || video::set_skin(Some((&name, &body))).map(|_| json!({}))).await?))
+}
+
+async fn no_skin() -> Reply {
+    Ok(Json(aside(|| video::set_skin(None).map(|_| json!({}))).await?))
 }
 
 async fn get_video(State(app): Shared, Url(token): Url<String>) -> Result<Response, Fail> {

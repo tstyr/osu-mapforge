@@ -14,6 +14,7 @@ use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
 use crate::ai::setup::{Remote, download};
+use crate::osufile::safe_name;
 use crate::paths::home;
 
 const DANSER: Remote = Remote {
@@ -23,42 +24,16 @@ const DANSER: Remote = Remote {
 };
 const WORKS_HERE: bool = cfg!(all(windows, target_arch = "x86_64"));
 const ONLY_WINDOWS: &str = "動画の書き出しは 64bit の Windows だけに対応しています";
+/// 作業場所の中での、スキンのフォルダ名
+const SKIN: &str = "skin";
 const STOPPED: &str = "中止しました";
 /// これだけ何も進まなければ、固まったとみなす
 const QUIET: Duration = Duration::from_secs(180);
 
-/// 圧縮のしかた。args は、danser が settings から組み立てるのと同じ ffmpeg の引数（試し撃ち用）。
-struct Encoder {
-    name: &'static str,
-    settings: &'static str,
-    args: &'static str,
-}
-
-/// 速い順ではなく、GPUの会社ごとに1つずつ。使えるかどうかは試して決める。
-const ON_GPU: [Encoder; 3] = [
-    Encoder {
-        name: "h264_nvenc",
-        settings: r#"{"RateControl":"cq","CQ":30,"Profile":"high","Preset":"p7"}"#,
-        args: "-pix_fmt yuv420p -c:v h264_nvenc -rc vbr -b:v 400M -cq 30 -profile:v high -preset p7",
-    },
-    Encoder {
-        name: "h264_amf",
-        settings: r#"{"RateControl":"cqp","CQ":25,"Profile":"high","Preset":"quality"}"#,
-        args: "-pix_fmt yuv420p -c:v h264_amf -usage transcoding -rc cqp -qp_i 25 -qp_p 25 -qp_b 25 \
-               -profile:v high -preset:v quality",
-    },
-    Encoder {
-        name: "h264_qsv",
-        settings: r#"{"RateControl":"icq","Quality":25,"Profile":"high","Preset":"slow"}"#,
-        args: "-pix_fmt nv12 -c:v h264_qsv -global_quality 25 -profile:v high -preset slow",
-    },
-];
-/// どのPCでも動く
-const ON_CPU: Encoder = Encoder {
-    name: "libx264",
-    settings: r#"{"RateControl":"crf","CRF":20,"Profile":"high","Preset":"veryfast"}"#,
-    args: "",
-};
+/// 圧縮のしかた。GPUの圧縮より遅いが、同じ画質で半分ほどの大きさになり、どのPCでも同じように動く。
+/// 20秒の見本で、VMAF は約95（GPUの h264_nvenc で同じ画質にすると約1.4倍の大きさ）。
+const ENCODER: &str = "libx264";
+const QUALITY: &str = r#"{"RateControl":"crf","CRF":23,"Profile":"high","Preset":"medium","AdditionalOptions":"-tune animation"}"#;
 
 fn dir() -> PathBuf {
     let d = home().join("danser");
@@ -114,8 +89,69 @@ pub fn versions(osz: &[u8]) -> Result<Vec<String>> {
     Ok(maps(osz)?.iter().filter_map(|m| version_of(m)).collect())
 }
 
+fn skins() -> PathBuf {
+    home().join("skin")
+}
+
+fn skin_file() -> Option<PathBuf> {
+    let all = fs::read_dir(skins()).ok()?.flatten().map(|e| e.path());
+    all.into_iter().find(|p| p.extension().is_some_and(|e| e == "osk"))
+}
+
+/// 動画に使うスキンの名前。None なら danser に付いてくるもの。
+pub fn skin_name() -> Option<String> {
+    Some(skin_file()?.file_stem()?.to_string_lossy().into_owned())
+}
+
+/// 動画に使うスキン (.osk) を覚える。None なら元に戻す。
+pub fn set_skin(new: Option<(&str, &[u8])>) -> Result<()> {
+    if let Some((_, osk)) = new {
+        check_skin(osk)?;
+    }
+    clear(&skins())?;
+    if let Some((name, osk)) = new {
+        fs::create_dir_all(skins())?;
+        let name = name.strip_suffix(".osk").unwrap_or(name);
+        fs::write(skins().join(format!("{}.osk", safe_name(name))), osk)?;
+    }
+    Ok(())
+}
+
+pub fn skin() -> Result<Option<Vec<u8>>> {
+    skin_file().map(|f| fs::read(&f).context("スキンを読めません")).transpose()
+}
+
+fn check_skin(osk: &[u8]) -> Result<()> {
+    let z = zip::ZipArchive::new(Cursor::new(osk)).context("スキン (.osk) を開けません")?;
+    let mut names = z.file_names().flatten().map(|n| n.to_lowercase());
+    ensure!(
+        names.any(|n| n.ends_with("skin.ini") || n.ends_with("hitcircle.png") || n.ends_with("cursor.png")),
+        "スキン (.osk) ではないようです"
+    );
+    Ok(())
+}
+
+/// to に展開する。1段深いフォルダに入っているものは、引き上げる。
+fn put_skin(osk: &[u8], to: &Path) -> Result<()> {
+    check_skin(osk)?;
+    let tmp = to.with_extension("tmp");
+    // 使えない名前のものは、描画に要らないので飛ばす
+    unzip(Cursor::new(osk), &tmp, &|n| safe_path(n).is_some())?;
+    let inner = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).find(|p| p.join("skin.ini").is_file());
+    let from = inner.filter(|_| !tmp.join("skin.ini").is_file()).unwrap_or(tmp);
+    Ok(patient(|| fs::rename(&from, to))?)
+}
+
 /// .osz の中の難易度 version をオートで遊ぶ動画 (720p, mp4) を out に書く。
-pub fn render(osz: &[u8], version: &str, out: &Path, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
+/// skin は .osk の中身。None なら danser に付いてくるもの。
+pub fn render(
+    osz: &[u8],
+    version: &str,
+    skin: Option<&[u8]>,
+    out: &Path,
+    stop: &AtomicBool,
+    log: &dyn Fn(&str),
+) -> Result<()> {
     ensure!(WORKS_HERE, ONLY_WINDOWS);
     ensure!(ready(), "動画の道具がまだ入っていません");
     log("動画の準備をしています");
@@ -130,46 +166,17 @@ pub fn render(osz: &[u8], version: &str, out: &Path, stop: &AtomicBool, log: &dy
     let image = crate::osufile::parse(&String::from_utf8_lossy(&map)).background;
     let bare = image.is_empty() || image.contains("..") || !set.join(image).is_file();
 
-    // MAPFORGE_ENCODER: 試し撃ちをせずに、まずこれで圧縮する（失敗したときの動きを確かめる用）
-    let forced = std::env::var("MAPFORGE_ENCODER").ok();
-    let first = match &forced {
-        Some(name) => name.as_str(),
-        None => ON_GPU.iter().find(|e| works(e, stop)).map_or(ON_CPU.name, |e| e.name),
-    };
+    if let Some(s) = skin {
+        put_skin(s, &work.0.join("skins").join(SKIN))?;
+    }
+    let settings = settings(&work.0, bare, skin.is_some()).to_string();
+    let video = shoot(&work.0, &md5, &settings, stop, log)?;
     ensure!(!stop.load(Relaxed), STOPPED);
-    if first == ON_CPU.name {
-        log("GPUでは圧縮できないので、CPUを使います");
-    }
-    let mut made = shoot(&work.0, &md5, bare, first, stop, log);
-    if let Err(Failed { drawing: true, why }) = &made
-        && first != ON_CPU.name
-        && !stop.load(Relaxed)
-    {
-        log(&format!("{first} で圧縮できないので、CPUでやり直します（{}）", short(why)));
-        made = shoot(&work.0, &md5, bare, ON_CPU.name, stop, log);
-    }
-    ensure!(!stop.load(Relaxed), STOPPED);
-    match made {
-        Ok(video) => deliver(&video, out),
-        Err(f) => Err(f.why),
-    }
-}
-
-/// drawing: 描画は始まっていたか（始まっていなければ、圧縮のしかたを変えても無駄）
-struct Failed {
-    drawing: bool,
-    why: anyhow::Error,
+    deliver(&video, out)
 }
 
 /// danser を1回動かす。
-fn shoot(
-    work: &Path,
-    md5: &str,
-    bare: bool,
-    encoder: &str,
-    stop: &AtomicBool,
-    log: &dyn Fn(&str),
-) -> Result<PathBuf, Failed> {
+fn shoot(work: &Path, md5: &str, settings: &str, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<PathBuf> {
     let (mut opening, mut drawing, mut missing) = (false, false, false);
     let mut told = (None, Instant::now());
     let mut run = || -> Result<PathBuf> {
@@ -179,7 +186,7 @@ fn shoot(
             let _ = fs::remove_file(app.join(f));
         }
         fs::create_dir_all(app.join("settings"))?;
-        fs::write(app.join("settings/mapforge.json"), settings(work, bare, encoder).to_string())?;
+        fs::write(app.join("settings/mapforge.json"), settings)?;
         let video = work.join("out/video.mp4");
         let _ = fs::remove_file(&video);
         let mut cmd = Command::new(app.join("danser-cli.exe"));
@@ -214,39 +221,34 @@ fn shoot(
     };
     let made = run();
     made.map_err(|e| {
-        let why = if !opening || drawing || missing || stop.load(Relaxed) {
+        if !opening || drawing || missing || stop.load(Relaxed) {
             e
         } else {
             e.context(
                 "描画 (OpenGL) を始められませんでした。GPUのドライバーを更新するか、\
                  リモート接続やサービスではなく、PCの画面から起動してください",
             )
-        };
-        Failed { drawing, why }
+        }
     })
-}
-
-/// そのPCで本当に圧縮できるか、短い映像で試す。
-fn works(e: &Encoder, stop: &AtomicBool) -> bool {
-    let mut cmd = Command::new(app().join("ffmpeg/ffmpeg.exe"));
-    cmd.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=0.5"]);
-    cmd.args(e.args.split_whitespace()).args(["-f", "null", "-"]);
-    // ふだんは1秒ほどだが、PCが混んでいると何倍もかかる
-    watch(cmd, Duration::from_secs(60), stop, &mut |_| {}).is_ok_and(|r| r.ok)
 }
 
 /// 書いていない項目は danser の初期値になる。
 /// bare: 背景のない譜面。danser に付いてくる絵は作者名の表記が要るので、真っ黒にして見せない。
-fn settings(work: &Path, bare: bool, encoder: &str) -> Value {
+fn settings(work: &Path, bare: bool, skinned: bool) -> Value {
     let dim = if bare { json!({ "Intro": 1, "Normal": 1, "Breaks": 1 }) } else { json!({ "Normal": 0.8 }) };
     let at = |d: &str| work.join(d).to_string_lossy().into_owned();
-    let mut v = json!({
+    json!({
         // 初期値は osu! 本体のフォルダなので、必ず上書きする
         "General": {
             "OsuSongsDir": at("songs"),
             "OsuSkinsDir": at("skins"),
             "OsuReplaysDir": at("replays"),
             "DiscordPresenceOn": false,
+        },
+        "Skin": {
+            "CurrentSkin": if skinned { SKIN } else { "default" },
+            "UseColorsFromSkin": skinned,
+            "Cursor": { "UseSkinCursor": skinned },
         },
         "Audio": { "GeneralVolume": 1, "MusicVolume": 1, "SampleVolume": 0.6 },
         // HideOthers がないと、ランキングを osu! のサーバーへ聞きに行く
@@ -264,15 +266,12 @@ fn settings(work: &Path, bare: bool, encoder: &str) -> Value {
             "FrameWidth": 1280,
             "FrameHeight": 720,
             "FPS": 60,
-            "Encoder": encoder,
+            "Encoder": ENCODER,
+            ENCODER: serde_json::from_str::<Value>(QUALITY).expect("決まった文字列"),
             "OutputDir": at("out"),
             "Container": "mp4",
         },
-    });
-    if let Some(e) = ON_GPU.iter().chain([&ON_CPU]).find(|e| e.name == encoder) {
-        v["Recording"][encoder] = serde_json::from_str(e.settings).expect("決まった文字列");
-    }
-    v
+    })
 }
 
 /// `… Progress: 42%, Speed: …` の 42
@@ -436,11 +435,6 @@ fn reason(tail: &VecDeque<String>) -> String {
     };
     let text = lines[from..].join(" / ");
     if text.is_empty() { note.into() } else { text.chars().take(800).collect() }
-}
-
-fn short(e: &anyhow::Error) -> String {
-    let s = e.to_string();
-    if s.chars().count() > 160 { s.chars().take(160).chain(['…']).collect() } else { s }
 }
 
 /// 窓を出さずに動かし、終わるのを待つ。stop が立つか quiet の間なにも進まなければ、孫まで止める。
@@ -655,18 +649,31 @@ mod tests {
     #[test]
     fn settings_stay_inside_the_work_folder() {
         let work = Path::new("作業 場所");
-        for e in ON_GPU.iter().chain([&ON_CPU]) {
-            let v = settings(work, false, e.name);
-            for d in ["OsuSongsDir", "OsuSkinsDir", "OsuReplaysDir"] {
-                assert!(v["General"][d].as_str().unwrap().starts_with("作業 場所"), "{d}");
-            }
-            assert!(v["Recording"]["OutputDir"].as_str().unwrap().starts_with("作業 場所"));
-            assert_eq!(v["Recording"]["Encoder"], e.name);
-            assert!(v["Recording"][e.name]["RateControl"].is_string(), "{}", e.name);
+        let v = settings(work, false, true);
+        for d in ["OsuSongsDir", "OsuSkinsDir", "OsuReplaysDir"] {
+            assert!(v["General"][d].as_str().unwrap().starts_with("作業 場所"), "{d}");
         }
-        let dim = |bare| settings(work, bare, "libx264")["Playfield"]["Background"]["Dim"].clone();
+        assert!(v["Recording"]["OutputDir"].as_str().unwrap().starts_with("作業 場所"));
+        assert_eq!(v["Recording"]["Encoder"], ENCODER);
+        assert_eq!(v["Recording"][ENCODER]["RateControl"], "crf");
+        assert_eq!(v["Skin"]["CurrentSkin"], SKIN);
+        let dim = |bare| settings(work, bare, false)["Playfield"]["Background"]["Dim"].clone();
         assert!(dim(true)["Intro"] == 1 && dim(false)["Normal"] == 0.8);
-        assert!(settings(work, true, "nosuch")["Recording"]["nosuch"].is_null());
+    }
+
+    #[test]
+    fn skins_are_unpacked_flat() {
+        let dir = fresh("skin");
+        for (i, top) in ["", "My Skin/"].iter().enumerate() {
+            let (ini, font) = (format!("{top}skin.ini"), format!("{top}Numbers/a-0.png"));
+            let osk = zip_of(&[(&ini, "x"), (&font, "y"), ("../evil.png", "z"), ("bad .", "z")]);
+            let to = dir.join(format!("s{i}"));
+            put_skin(&osk, &to).unwrap();
+            assert!(to.join("skin.ini").is_file() && to.join("Numbers/a-0.png").is_file());
+        }
+        assert!(!dir.join("evil.png").exists());
+        assert!(check_skin(&zip_of(&[("a.osu", "x")])).is_err() && check_skin(b"x").is_err());
+        clear(&dir).unwrap();
     }
 
     #[test]
@@ -743,7 +750,7 @@ mod tests {
         let version = versions(&osz).unwrap().remove(0);
         let (dir, stop) = (fresh("real"), AtomicBool::new(false));
         let at = std::cell::Cell::new(None);
-        let e = render(&osz, &version, &dir.join("x.mp4"), &stop, &|s| {
+        let e = render(&osz, &version, None, &dir.join("x.mp4"), &stop, &|s| {
             if at.get().is_none() && s.ends_with('%') && !s.ends_with(" 0%") {
                 at.set(Some(Instant::now()));
                 stop.store(true, Relaxed);

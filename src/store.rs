@@ -171,8 +171,10 @@ struct BriefMade {
     stars: f64,
 }
 
+type Found = (SystemTime, String, Option<Saved<Vec<Brief>>>);
+
 /// 残してある曲。最近さわった順。
-fn all() -> Vec<(SystemTime, String, Option<Saved<Vec<Brief>>>)> {
+fn all() -> Vec<Found> {
     let mut v: Vec<_> = fs::read_dir(root())
         .into_iter()
         .flatten()
@@ -185,12 +187,12 @@ fn all() -> Vec<(SystemTime, String, Option<Saved<Vec<Brief>>>)> {
             Some((time, id, saved))
         })
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v
 }
 
 pub fn list() -> Vec<Value> {
-    let brief = |(_, id, s): (_, String, Option<Saved<Vec<Brief>>>)| {
+    let brief = |(_, id, s): Found| {
         let s = s?;
         let stars: Vec<f64> = s.maps.iter().map(|m| m.made.stars).collect();
         Some(json!({ "id": id, "title": s.title, "artist": s.artist, "stars": stars }))
