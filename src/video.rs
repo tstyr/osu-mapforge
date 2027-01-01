@@ -33,7 +33,7 @@ const QUIET: Duration = Duration::from_secs(180);
 /// 圧縮のしかた。GPUの圧縮より遅いが、同じ画質で半分ほどの大きさになり、どのPCでも同じように動く。
 /// 20秒の見本で、VMAF は約95（GPUの h264_nvenc で同じ画質にすると約1.4倍の大きさ）。
 const ENCODER: &str = "libx264";
-const QUALITY: &str = r#"{"RateControl":"crf","CRF":23,"Profile":"high","Preset":"medium","AdditionalOptions":"-tune animation"}"#;
+const QUALITY: &str = r#"{"RateControl":"crf","CRF":23,"Profile":"high","Preset":"medium","AdditionalOptions":"-tune animation -threads 6"}"#;
 
 fn dir() -> PathBuf {
     let d = home().join("danser");
@@ -443,8 +443,8 @@ fn watch(mut cmd: Command, quiet: Duration, stop: &AtomicBool, each: &mut dyn Fn
     {
         use std::os::windows::process::CommandExt;
         const NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL: u32 = 0x4000; // 書き出しの間も、ほかの作業が重くならないように
-        cmd.creation_flags(NO_WINDOW | BELOW_NORMAL);
+        // 優先度は下げない。PCが忙しいと順番がまったく回ってこず、何分も止まってしまう
+        cmd.creation_flags(NO_WINDOW);
     }
     let job = job::Job::new()?;
     let name = cmd.get_program().to_string_lossy().into_owned();
