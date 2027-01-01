@@ -84,15 +84,17 @@ async function show(v) {
   setAll(v); setNames(v.song); setBack(v.song.background);
   $("more").open = !song.title_ascii || !song.artist_ascii;
 }
+const NAMES = [["title", "title"], ["artist", "artist"], ["titleAscii", "title_ascii"], ["artistAscii", "artist_ascii"]];
 // v.added があれば、いま作った中で一番難しいものを選ぶ。なければ選んでいたものを保つ
 function setAll(v) {
   const pick = v.added?.at(-1) ?? maps[cur]?.id;
   maps = v.maps.map(number); cur = maps.findIndex((m) => m.id === pick); if (cur < 0) cur = Math.max(0, maps.length - 1);
   setSong(v.song);
 }
-function setNames(n) {
+// sent: 送ったときの入力。その後に打ち直された欄は、上書きしない
+function setNames(n, sent) {
   Object.assign(song, { title: n.title, artist: n.artist, title_ascii: n.title_ascii, artist_ascii: n.artist_ascii });
-  $("title").value = n.title; $("artist").value = n.artist; $("titleAscii").value = n.title_ascii; $("artistAscii").value = n.artist_ascii;
+  for (const [id, k] of NAMES) if (!sent || $(id).value === sent[k]) $(id).value = n[k];
   $("moreText").textContent = `英字の名前と背景: ${n.artist_ascii || "（未入力）"} - ${n.title_ascii || "（未入力）"}`;
 }
 function setBack(on) {
@@ -100,8 +102,8 @@ function setBack(on) {
   if (on) $("backImage").src = `/api/song/${song.id}/background?${Date.now()}`; else $("backImage").removeAttribute("src");
 }
 const rename = () => during("名前を変えています", async () => {
-  const q = { title: $("title").value, artist: $("artist").value, title_ascii: $("titleAscii").value, artist_ascii: $("artistAscii").value };
-  try { setNames(await post(`/api/song/${song.id}/names`, q)); } catch (e) { setNames(song); throw e; }
+  const q = Object.fromEntries(NAMES.map(([id, k]) => [k, $(id).value]));
+  try { setNames(await post(`/api/song/${song.id}/names`, q), q); } catch (e) { setNames(song); throw e; }
 }, true);
 
 async function listSongs() {
