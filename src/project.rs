@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use anyhow::{Result, bail};
 
 use crate::ai::{self, Device, Job, Model};
+use crate::background;
 use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
 use crate::osufile::{Beatmap, TimingPoint, pack_osz, safe_name};
 
@@ -15,6 +16,8 @@ pub struct Project {
     pub song: Song,
     /// .osz に入れる音源の名前と中身
     pub audio: Arc<(String, Vec<u8>)>,
+    /// 背景画像の名前と中身
+    pub background: Option<Arc<(String, Vec<u8>)>>,
     /// AIに聴かせる音
     listen: Arc<Vec<f32>>,
 }
@@ -22,7 +25,13 @@ pub struct Project {
 impl Project {
     pub fn open(path: &Path, hints: Hints) -> Result<Self> {
         let (song, a) = Song::load(path, hints)?;
-        Ok(Self { song, audio: Arc::new(a.for_osu(path)?), listen: Arc::new(ai::listen_track(&a)) })
+        let background = a.cover.as_deref().and_then(|c| background::prepare(c).ok()).map(Arc::new);
+        Ok(Self {
+            song,
+            audio: Arc::new(a.for_osu(path)?),
+            background,
+            listen: Arc::new(ai::listen_track(&a)),
+        })
     }
 
     /// (ファイル名, 中身)。同じ名前の難易度には番号を付けて区別する。
@@ -31,7 +40,9 @@ impl Project {
         for m in maps {
             let mut b = m.beatmap.clone();
             (b.title, b.artist) = (self.song.title.clone(), self.song.artist.clone());
+            (b.title_ascii, b.artist_ascii) = (self.song.title_ascii.clone(), self.song.artist_ascii.clone());
             b.audio_filename = self.audio.0.clone();
+            b.background = self.background.as_ref().map_or(String::new(), |g| g.0.clone());
             let base = b.version.clone();
             let mut k = 2;
             while out.iter().any(|o| o.version == b.version) {
@@ -41,7 +52,8 @@ impl Project {
             out.push(b);
         }
         let name = safe_name(&format!("{} - {}", self.song.artist, self.song.title)) + ".osz";
-        Ok((name, pack_osz(&out, (&self.audio.0, &self.audio.1))?))
+        let files = [Some(&self.audio), self.background.as_ref()].into_iter().flatten();
+        Ok((name, pack_osz(&out, &files.map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>())?))
     }
 }
 

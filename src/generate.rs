@@ -56,6 +56,9 @@ pub struct Song {
     pub kiai: Vec<(f64, f64)>,
     pub title: String,
     pub artist: String,
+    /// osu! の英字欄に入れる名前
+    pub title_ascii: String,
+    pub artist_ascii: String,
 }
 
 /// 利用者が値を分かっているときの指定。None は自動。
@@ -75,6 +78,8 @@ impl Song {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         song.title = a.title.clone().or(stem).unwrap_or_else(|| "Untitled".into());
         song.artist = a.artist.clone().unwrap_or_else(|| "Unknown".into());
+        song.title_ascii = crate::roman::romanize(&song.title);
+        song.artist_ascii = crate::roman::romanize(&song.artist);
         Ok((song, a))
     }
 
@@ -90,6 +95,8 @@ impl Song {
             kiai: vec![],
             title: "Untitled".into(),
             artist: "Unknown".into(),
+            title_ascii: String::new(),
+            artist_ascii: String::new(),
         };
         Ok(song.with_tempo(hints))
     }
@@ -179,6 +186,8 @@ pub struct Options {
     /// スライダー率。None なら手本か標準値
     pub slider: Option<f64>,
     pub creator: String,
+    /// AI: ★が狙いから外れたら、近いものができるまで何回か作り直す
+    pub careful: bool,
 }
 
 impl Default for Options {
@@ -190,6 +199,7 @@ impl Default for Options {
             density: 1.0,
             slider: None,
             creator: "mapforge".into(),
+            careful: false,
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod analysis;
 pub mod audio;
+pub mod background;
 pub mod check;
 pub mod generate;
 mod math;
@@ -12,5 +13,7 @@ pub mod paths;
 mod placement;
 pub mod project;
 pub mod rhythm;
+pub mod roman;
 pub mod style;
+pub mod video;
 pub mod web;

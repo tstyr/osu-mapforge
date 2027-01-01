@@ -39,10 +39,10 @@ const GRAPHS: [(&str, &[u8]); 2] = [
 ];
 const RECIPE: &str = include_str!("../../assets/ai/weights.json");
 
-struct Remote {
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
+pub(crate) struct Remote {
+    pub(crate) url: &'static str,
+    pub(crate) size: u64,
+    pub(crate) sha256: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +168,13 @@ fn hash(p: &Path) -> Result<String> {
     }
 }
 
-fn download(r: &Remote, to: &Path, what: &str, stop: &AtomicBool, log: &dyn Fn(&str)) -> Result<()> {
+pub(crate) fn download(
+    r: &Remote,
+    to: &Path,
+    what: &str,
+    stop: &AtomicBool,
+    log: &dyn Fn(&str),
+) -> Result<()> {
     download_with(r, to, what, stop, Duration::from_secs(30), log)
 }
 

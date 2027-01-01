@@ -20,6 +20,8 @@ pub struct Audio {
     pub channels: Vec<Vec<f32>>,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// 埋め込まれたジャケット画像（ファイルの中身そのまま）
+    pub cover: Option<Vec<u8>>,
     /// 元のファイルのまま osu! に渡せるときの拡張子
     pub as_is: Option<&'static str>,
 }
@@ -118,7 +120,7 @@ pub fn decode(path: &Path) -> Result<Audio> {
         }
     }
     let filled = |s: Option<String>| s.filter(|v| !v.is_empty());
-    Ok(Audio { rate, channels, title: filled(title), artist: filled(artist), as_is })
+    Ok(Audio { rate, channels, title: filled(title), artist: filled(artist), cover: None, as_is })
 }
 
 impl Audio {

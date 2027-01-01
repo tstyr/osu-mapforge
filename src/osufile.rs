@@ -93,6 +93,9 @@ impl HitObject {
 pub struct Beatmap {
     pub title: String,
     pub artist: String,
+    /// 英字欄。空なら title / artist の英数字だけを使う
+    pub title_ascii: String,
+    pub artist_ascii: String,
     pub creator: String,
     pub version: String,
     pub source: String,
@@ -118,6 +121,8 @@ impl Default for Beatmap {
         Self {
             title: "Untitled".into(),
             artist: "Unknown".into(),
+            title_ascii: String::new(),
+            artist_ascii: String::new(),
             creator: "mapforge".into(),
             version: "Normal".into(),
             source: String::new(),
@@ -141,6 +146,12 @@ impl Default for Beatmap {
 }
 
 impl Beatmap {
+    /// 英字欄に書く (曲名, アーティスト名)
+    fn latin(&self) -> (String, String) {
+        let pick = |given: &str, full: &str| ascii(if given.trim().is_empty() { full } else { given });
+        (pick(&self.title_ascii, &self.title), pick(&self.artist_ascii, &self.artist))
+    }
+
     pub fn has_red(&self) -> bool {
         self.timing.iter().any(|p| p.uninherited)
     }
@@ -183,9 +194,9 @@ impl Beatmap {
             self.preview_time,
             n(self.stack_leniency),
             self.mode,
-            ascii(&self.title),
+            self.latin().0,
             oneline(&self.title),
-            ascii(&self.artist),
+            self.latin().1,
             oneline(&self.artist),
             oneline(&self.creator),
             oneline(&self.version),
@@ -319,6 +330,8 @@ pub fn parse(text: &str) -> Beatmap {
     let num = |k: &str, d: f64| kv.get(k).and_then(|v| float(v)).unwrap_or(d);
     bm.title = text("TitleUnicode", "Title");
     bm.artist = text("ArtistUnicode", "Artist");
+    bm.title_ascii = text("Title", "");
+    bm.artist_ascii = text("Artist", "");
     bm.creator = text("Creator", "");
     bm.version = text("Version", "");
     bm.source = text("Source", "");
@@ -583,23 +596,26 @@ pub fn safe_name(s: &str) -> String {
     if s.is_empty() { "untitled".into() } else { s }
 }
 
-/// maps と音源 (zip 内の名前, 中身) から .osz を作る。
-pub fn pack_osz(maps: &[Beatmap], audio: (&str, &[u8])) -> Result<Vec<u8>> {
+/// maps と、音源や背景 (zip 内の名前, 中身) から .osz を作る。
+pub fn pack_osz(maps: &[Beatmap], files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
     let pack = zip::write::SimpleFileOptions::default();
-    let store = pack.compression_method(zip::CompressionMethod::Stored); // 音声は縮まないのでそのまま
-    z.start_file(audio.0, store)?;
-    z.write_all(audio.1)?;
+    let store = pack.compression_method(zip::CompressionMethod::Stored); // 音声や画像は縮まないのでそのまま
+    for (name, body) in files {
+        z.start_file(*name, store)?;
+        z.write_all(body)?;
+    }
     let mut used: Vec<String> = vec![];
     for m in maps {
         // 中のファイル名は、文字化けしないよう英数字だけにする。長いときは曲名の方を縮める
         // （難易度名が切れると、どれも同じ名前になってしまう）
         let short = |s: &str, n: usize| ascii(s).chars().take(n).collect::<String>();
+        let latin = m.latin();
         let mut k = 1;
         let name = loop {
             let count = if k > 1 { format!(" {k}") } else { String::new() };
             let tail = format!(" ({}) [{}{count}]", short(&m.creator, 16), short(&m.version, 24));
-            let head = short(&format!("{} - {}", ascii(&m.artist), ascii(&m.title)), 80 - tail.len());
+            let head = short(&format!("{} - {}", latin.1, latin.0), 80 - tail.len());
             let name = safe_name(&(head.trim_end().to_string() + &tail)) + ".osu";
             if !used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
                 break name;
@@ -731,7 +747,7 @@ mod tests {
             |v: &str| Beatmap { title: long.clone(), artist: long.clone(), version: v.into(), ..sample() };
         // 記号だけの名前は英数字にするとどちらも Untitled になる
         let maps = [map("Normal"), map("Hard"), map("★"), map("☆")];
-        let z = pack_osz(&maps, ("audio.mp3", b"x")).unwrap();
+        let z = pack_osz(&maps, &[("audio.mp3", b"x")]).unwrap();
         let z = zip::ZipArchive::new(std::io::Cursor::new(z)).unwrap();
         let names: Vec<_> = z.file_names().map(|n| n.unwrap().to_string()).collect();
         assert_eq!(names.len(), 5, "{names:?}");
