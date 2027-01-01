@@ -152,6 +152,30 @@ impl App {
         Ok(Json(json!({ "job": id })))
     }
 
+    /// AI を使わない処理（曲の読み込みなど）は、生成中の処理に待たせずすぐ始める。
+    fn start_bg(
+        &self,
+        text: &str,
+        work: impl FnOnce(&dyn Fn(&str)) -> Result<Value> + Send + 'static,
+    ) -> Reply {
+        let id = new_id();
+        self.jobs.lock().unwrap().insert(id.clone(), Progress { text: text.into(), result: None });
+        let (table, job_id) = (self.jobs.clone(), id.clone());
+        tokio::task::spawn_blocking(move || {
+            let tell = |s: &str| {
+                if let Some(j) = table.lock().unwrap().get_mut(&job_id) {
+                    j.text = s.to_string();
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&tell)))
+                .unwrap_or_else(|_| Err(anyhow!("予期しないエラーが起きました")));
+            if let Some(j) = table.lock().unwrap().get_mut(&job_id) {
+                j.result = Some(result);
+            }
+        });
+        Ok(Json(json!({ "job": id })))
+    }
+
     fn opened(&self, id: &str) -> Option<Arc<Session>> {
         self.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned()
     }
@@ -343,7 +367,7 @@ impl Drop for Temp {
 async fn upload(State(app): Shared, head: HeaderMap, body: Bytes) -> Reply {
     let name = file_name(&head, "song");
     let me = app.clone();
-    app.start(move |_, tell| {
+    app.start_bg("曲を読み込んでいます", move |tell| {
         let id = store::id_of(&body);
         if store::has(&id) {
             tell("前に作ったものを開いています");

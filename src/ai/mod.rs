@@ -61,8 +61,8 @@ const MAX_ASK: f64 = 8.0;
 /// osu!mania は同時押しを減らして、catch は横の動きを狭めて★を下げられるので、その分だけ難しめに作らせる
 const LIFT: f64 = 0.25;
 const LIFT_CATCH: f64 = 0.5;
-/// osu! はジャンプを広げて★を上げられるので、その分だけやさしめに作らせる（上がる★の実測から）
-const LIFT_STD: f64 = -0.3;
+/// osu! はジャンプを自然に整えるだけにし、AIが元の難易度でバランスよく作れるようにする
+const LIFT_STD: f64 = 0.0;
 
 /// 曲中では、無音がこれだけ (秒) 続いたらノーツを置かない。短い「止め」は曲の一部とみなす
 const REST: f64 = 1.0;
@@ -147,6 +147,19 @@ fn eased_log(mode: Mode, raw: f64, got: f64, log: &dyn Fn(&str)) {
     }
 }
 
+fn format_eta(elapsed_secs: f64, done: usize, total: usize) -> String {
+    if done == 0 || done >= total {
+        return String::new();
+    }
+    let secs = (elapsed_secs / done as f64 * (total - done) as f64).round() as u64;
+    if secs >= 60 {
+        let (m, s) = (secs / 60, secs % 60);
+        if s == 0 { format!("（あと約 {m}分）") } else { format!("（あと約 {m}分{s:02}秒）") }
+    } else {
+        format!("（あと約 {}秒）", secs.max(1))
+    }
+}
+
 fn rounded_ask(tried: &[(f64, f64)], aim: f64, lift: f64) -> f64 {
     let ask = next_ask(tried, aim);
     if lift > 0.0 { (ask * 2.0).round() / 2.0 } else { ask }
@@ -187,8 +200,8 @@ pub fn make_maps_knowing(
         let mut ask = rounded_ask(&[], aim0, lift0);
         let mut tried = vec![];
         for _ in 0..TRIES {
-            let (_, raw) = attempt(model, song, audio, stars0, ask, first_opt, Some(range), &|p| {
-                log(&format!("AIで難しさを合わせています {p}%"))
+            let (_, raw) = attempt(model, song, audio, stars0, ask, first_opt, Some(range), &|p, eta| {
+                log(&format!("AIで難しさを合わせています {p}%{eta}"))
             })?;
             let est = raw / TRIAL_SHARE;
             tried.push((ask, est));
@@ -218,8 +231,8 @@ pub fn make_maps_knowing(
             })
             .collect();
         let n = specs.len();
-        let batch_got = attempt_batch(model, song, audio, &specs, &|p| {
-            log(&format!("AIで生成中（{n}譜面まとめて） {p}%"))
+        let batch_got = attempt_batch(model, song, audio, &specs, &|p, eta| {
+            log(&format!("AIで生成中（{n}譜面まとめて） {p}%{eta}"))
         })?;
         for ((made, raw), (opt, stars, ask, _lift)) in batch_got.into_iter().zip(specs) {
             known.of(song, &opt).add(ask, raw);
@@ -244,8 +257,8 @@ pub fn make_maps_knowing(
                 }
                 log(&format!("★{:.2} でした。★{stars} に近づくよう作り直します", best.0.stars));
                 let retry_opt = Options { seed: opt.seed.wrapping_add((k + 1) as u64), ..opt.clone() };
-                let got = attempt(model, song, audio, stars, next, &retry_opt, None, &|p| {
-                    log(&format!("AIで生成中（{}回目） {p}%", k + 2))
+                let got = attempt(model, song, audio, stars, next, &retry_opt, None, &|p, eta| {
+                    log(&format!("AIで生成中（{}回目） {p}%{eta}", k + 2))
                 });
                 let (m2, raw2) = match got {
                     Ok(v) => v,
@@ -306,7 +319,7 @@ pub fn make_map_knowing(
     let stop = model.stop.clone();
     let mut run = |ask, seed, range, what: &str| {
         let opt = Options { seed, ..opt.clone() };
-        attempt(model, song, audio, stars, ask, &opt, range, &|p| log(&format!("{what}{on} {p}%")))
+        attempt(model, song, audio, stars, ask, &opt, range, &|p, eta| log(&format!("{what}{on} {p}%{eta}")))
     };
     if let Job::Part { start, end, ask, jump } = job {
         let mut made = run(ask, opt.seed, Some((start, end)), "AIで作り直し中")?.0;
@@ -462,7 +475,7 @@ fn attempt_batch(
     song: &Song,
     audio: &[f32],
     specs: &[(Options, f64, f64, f64)],
-    tell: &dyn Fn(usize),
+    tell: &dyn Fn(usize, &str),
 ) -> Result<Vec<(Made, f64)>> {
     let song_length = audio.len() as f64 * 1000.0 / decode::RATE as f64;
     let shells: Vec<Beatmap> = specs
@@ -489,7 +502,7 @@ fn attempt_batch(
     let silent = silences(song);
     let windows = decode::windows(audio.len(), None);
     let mut rngs: Vec<_> = specs.iter().map(|(opt, _, _, _)| fastrand::Rng::with_seed(opt.seed)).collect();
-    let mut told = 0;
+    let mut timer: Option<std::time::Instant> = None;
     let all_events = decode::run_batch(&orders, &timing, &windows, |i, prompts, rules| {
         if model.stop.load(Relaxed) {
             bail!("中止しました");
@@ -519,10 +532,15 @@ fn attempt_batch(
                 t
             });
         let percent = (i + 1) * 100 / windows.len();
-        if percent / 5 > told {
-            told = percent / 5;
-            tell(percent);
-        }
+        let eta = match timer {
+            Some(t) => format_eta(t.elapsed().as_secs_f64(), i, windows.len() - 1),
+            None => {
+                // 最初の窓はセッション準備を含むため、次の窓から見積もる
+                timer = Some(std::time::Instant::now());
+                String::new()
+            }
+        };
+        tell(percent, &eta);
         got
     })?;
     all_events
@@ -588,7 +606,7 @@ fn attempt(
     ask: f64,
     opt: &Options,
     range: Option<(i32, i32)>,
-    tell: &dyn Fn(usize),
+    tell: &dyn Fn(usize, &str),
 ) -> Result<(Made, f64)> {
     let mut shell = timing_shell(song, stars, opt);
     shell.timing.retain(|p| p.uninherited);
@@ -606,7 +624,7 @@ fn attempt(
     let empty = range.is_some_and(|r| silent.iter().any(|s| s.0 <= r.0 as f64 && r.1 as f64 <= s.1));
     let windows = if empty { vec![] } else { decode::windows(audio.len(), range) };
     let mut rng = fastrand::Rng::with_seed(opt.seed);
-    let mut told = 0;
+    let mut timer: Option<std::time::Instant> = None;
     let events = decode::run(&order, &timing, &windows, range, |i, prompt, rules| {
         if model.stop.load(Relaxed) {
             bail!("中止しました");
@@ -629,10 +647,14 @@ fn attempt(
             t
         });
         let percent = (i + 1) * 100 / windows.len();
-        if percent / 5 > told {
-            told = percent / 5;
-            tell(percent);
-        }
+        let eta = match timer {
+            Some(t) => format_eta(t.elapsed().as_secs_f64(), i, windows.len() - 1),
+            None => {
+                timer = Some(std::time::Instant::now());
+                String::new()
+            }
+        };
+        tell(percent, &eta);
         got
     })?;
     finish_map(shell, &events, song, stars, ask, opt, range, &silent)
@@ -1040,6 +1062,16 @@ mod tests {
         let plan = Plan { stars: 6.0, lift: 0.0, trial: true, careful: false };
         let (asked, ..) = carry_out(plan, &mut k, false, &[Ok(6.0), Ok(6.0)]);
         assert_eq!(asked[0], (next_ask(&[], 6.0), None));
+    }
+
+    #[test]
+    fn eta_formats_cleanly() {
+        assert_eq!(format_eta(10.0, 0, 10), "");
+        assert_eq!(format_eta(10.0, 10, 10), "");
+        assert_eq!(format_eta(20.0, 4, 10), "（あと約 30秒）");
+        assert_eq!(format_eta(60.0, 5, 10), "（あと約 1分）");
+        assert_eq!(format_eta(90.0, 5, 10), "（あと約 1分30秒）");
+        assert_eq!(format_eta(125.0, 5, 10), "（あと約 2分05秒）");
     }
 
     #[test]

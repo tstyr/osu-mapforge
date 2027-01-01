@@ -10,22 +10,24 @@ use crate::check;
 use crate::math::interp;
 use crate::osufile::{Beatmap, HEIGHT, HitObject, Kind, WIDTH, curve_path};
 
-/// ★ごとの、1分あたりの短い連打の数。人の譜面 1136 枚の、多いほうから4分の1の所と、中央
+/// ★ごとの、1分あたりの短い連打の数。人の譜面 1136 枚の、多いほうから4分の1の所
 const STARS: [f64; 5] = [2.5, 3.4, 4.6, 5.9, 7.0];
 const BURSTS: [f64; 5] = [6.0, 13.0, 23.5, 36.0, 60.0];
-const CALM: [f64; 5] = [2.0, 5.3, 13.5, 20.0, 35.0];
 /// 1/2 拍のジャンプの大きさ（ノーツの直径が 1）。人の譜面の中央
-const JUMPS: [f64; 5] = [1.0, 1.2, 1.95, 2.3, 2.5];
+const JUMPS: [f64; 5] = [1.0, 1.2, 1.85, 2.2, 2.4];
 /// これより長い連打は流れとして作られたものなので、残す
 const SHORT: usize = 4;
-/// ジャンプの幅の倍率の範囲
-const NARROW: f64 = 0.7;
-const WIDE: f64 = 1.7;
+/// ジャンプの幅の倍率の範囲（広げすぎると全部ジャンプになって遊びにくくなる）
+const NARROW: f64 = 0.85;
+const WIDE: f64 = 1.25;
 /// 仕上がりのジャンプの大きさの範囲。`JUMPS` の何倍か
 const SMALL: f64 = 0.9;
-const LARGE: f64 = 1.35;
-/// 人の譜面よりジャンプが小さいときは、★を少し超えても、ここまでは広げる
-const ALWAYS: f64 = 1.2;
+const LARGE: f64 = 1.15;
+/// これよりすでに離れている所（直径が1）は広げない。大きいジャンプが画面端まで飛ぶのを防ぐ
+const BIG_FROM: f64 = 1.8;
+const BIG_STOP: f64 = 2.6;
+/// 1つのまとまりを余分に動かしてよい距離の上限（直径が1）
+const MAX_PUSH: f64 = 0.45;
 /// 動きの真ん中は、前後これだけの平均 (ms)
 const AROUND: f64 = 1500.0;
 
@@ -222,8 +224,10 @@ fn groups(bm: &Beatmap) -> Vec<Group> {
     out
 }
 
-/// まとまりどうしの間を share 倍にする。大きな流れは残し、まわりの平均を中心に広げる。
+/// まとまりどうしの間を share 倍にする。大きな流れと、すでに大きいジャンプは保ち、
+/// 小さすぎる所を中心にバランスよく整える。
 fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
+    let size = 2.0 * radius(bm);
     let mut objects = bm.objects.clone();
     for g in groups {
         let near = groups.partition_point(|x| x.time <= g.time - AROUND)
@@ -233,10 +237,20 @@ fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
             let w = 1.0 - (x.time - g.time).abs() / AROUND;
             (sum, all) = ((sum.0 + w * x.at.0, sum.1 + w * x.at.1), all + w);
         }
-        let by = |at: f64, sum: f64, lo: f64, hi: f64| {
-            ((share - 1.0) * (at - sum / all)).round().clamp(lo, hi) as i32
+        let mid = (sum.0 / all, sum.1 / all);
+        let off = (g.at.0 - mid.0, g.at.1 - mid.1);
+        let far_d = off.0.hypot(off.1) / size.max(1.0);
+        // 広げるときだけ、すでに大きい所は抑える。狭めるときは全体に同じだけ効かせる。
+        let amount = if share > 1.0 {
+            let keep = ((BIG_STOP - far_d) / (BIG_STOP - BIG_FROM)).clamp(0.0, 1.0);
+            1.0 + (share - 1.0) * keep
+        } else {
+            share
         };
-        let (dx, dy) = (by(g.at.0, sum.0, g.low.0, g.high.0), by(g.at.1, sum.1, g.low.1, g.high.1));
+        let push = (amount - 1.0) * far_d;
+        let scale = if push.abs() > MAX_PUSH { MAX_PUSH / push.abs() } else { 1.0 };
+        let by = |d: f64, lo: f64, hi: f64| ((amount - 1.0) * d * scale).round().clamp(lo, hi) as i32;
+        let (dx, dy) = (by(off.0, g.low.0, g.high.0), by(off.1, g.low.1, g.high.1));
         for o in &mut objects[g.notes.clone()] {
             (o.x, o.y) = (o.x + dx, o.y + dy);
             o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
@@ -247,38 +261,32 @@ fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
 
 /// 幅の倍率をどこからどこまで試すか
 fn limits(bm: &Beatmap, stars: f64) -> (f64, f64) {
-    let Some(now) = jump(bm) else { return (0.85, 1.3) };
+    let Some(now) = jump(bm) else { return (0.9, 1.15) };
     let human = interp(stars, &STARS, &JUMPS) / now.max(0.01);
-    let low = (SMALL * human).clamp(NARROW, ALWAYS);
-    (low, (LARGE * human).clamp(low.max(1.0), WIDE))
+    let low = (SMALL * human).clamp(NARROW, 1.0);
+    (low, (LARGE * human).clamp(1.0, WIDE))
 }
 
 /// 打ちやすく整え、★を狙いに近づける。整えた譜面とその★を返す。
 pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> {
+    let bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    let groups = groups(&bm);
+    let (mut low, mut high) = limits(&bm, stars);
     let mut best: Option<(Beatmap, f64)> = None;
-    for most in [BURSTS, CALM] {
-        let bm = thin(bm, stars, interp(stars, &STARS, &most), f);
-        let groups = groups(&bm);
-        let (mut low, mut high) = limits(&bm, stars);
-        // 端まで動かしても届かないことがあるので、先に両端を確かめる
-        for share in [low, high].into_iter().map(Some).chain([None; 6]) {
-            let (share, end) = share.map_or(((low + high) / 2.0, false), |s| (s, true));
-            let now = spread(&bm, &groups, share);
-            let got = check::stars(&now)?;
-            let miss = (got - stars).abs();
-            if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
-                best = Some((now, got));
-            }
-            if miss < 0.03 || end && (got > stars) == (share == low) {
-                break; // 合ったか、この先は離れるだけ
-            }
-            if !end {
-                if got > stars { high = share } else { low = share }
-            }
+    // 端まで動かしても届かないことがあるので、先に両端を確かめる
+    for share in [low, high].into_iter().map(Some).chain([None; 6]) {
+        let (share, end) = share.map_or(((low + high) / 2.0, false), |s| (s, true));
+        let now = spread(&bm, &groups, share);
+        let got = check::stars(&now)?;
+        let miss = (got - stars).abs();
+        if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
+            best = Some((now, got));
         }
-        // まだ難しすぎるときだけ、連打をもっと減らす
-        if best.as_ref().is_some_and(|b| b.1 < stars + 0.1) {
-            break;
+        if miss < 0.03 || end && (got > stars) == (share == low) {
+            break; // 合ったか、この先は離れるだけ
+        }
+        if !end {
+            if got > stars { high = share } else { low = share }
         }
     }
     Ok(best.expect("1回は作る"))
@@ -364,7 +372,8 @@ mod tests {
     fn part_takes_the_size_around_it() {
         let (old, f) = (busy(1.2), sound());
         let size = |around| jump(&match_to(&old, 4.6, around, &f)).unwrap();
-        assert!((size(Some(1.8)) - 1.8).abs() < 0.15, "{}", size(Some(1.8)));
+        // 広げ幅の上限 (WIDE) を超えて引き伸ばさない
+        assert!((size(Some(1.8)) - size(None) * WIDE).abs() < 0.1, "{} {}", size(None), size(Some(1.8)));
         // まわりのほうが小さくても縮めない
         assert!((size(Some(0.5)) - size(None)).abs() < 1e-9);
     }

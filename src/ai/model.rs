@@ -23,8 +23,8 @@ const HEAD_DIM: usize = 64;
 const NEG_MASK: f16 = f16::from_f32_const(-1e4);
 const ZERO_MASK: f16 = f16::from_f32_const(0.0);
 
-/// GPU でまとめて計算する難易度の数の上限。GTX 1070 の実測では 4 までは速くなり、5 からは伸びない。
-pub const MAX_BATCH: usize = 4;
+/// GPU でまとめて計算する難易度の数の上限。メモリと速度のバランスから 3 までにする。
+pub const MAX_BATCH: usize = 3;
 
 /// GPU で使う大きさの段階: (一度に読む前置きの長さ, 覚えておける単語の数)。
 /// DirectML は入力の長さが途中で変わると、以後ずっと毎回準備をやり直して倍以上遅くなる。
@@ -371,9 +371,9 @@ pub struct Model {
     cross: Vec<Tensor<f16>>,
     /// SIZES の各段階（batch = 1）。必要になったときに作る
     decoders: [Option<Decoder>; SIZES.len()],
-    /// batch >= 2 の各段階（同じ batch サイズで再利用し、サイズが変わったら片付ける）
+    /// batch >= 2 の各段階。メモリを使いすぎないよう最大2つだけ保持する（tier 3 は単独で保持）。
     batch_size: usize,
-    batch_decoders: [Option<Decoder>; SIZES.len()],
+    batch_decoders: Vec<(usize, Decoder)>,
     /// 答え合わせが済んだ段階
     checked: [bool; SIZES.len()],
     /// メモリが足りなかったことがある。以後は1段階だけを置く
@@ -429,7 +429,7 @@ impl Model {
             cross,
             decoders: Default::default(),
             batch_size: 0,
-            batch_decoders: Default::default(),
+            batch_decoders: vec![],
             checked: Default::default(),
             tight: false,
         };
@@ -510,15 +510,16 @@ impl Model {
     fn decoder(&mut self, n: usize) -> Result<&mut Decoder> {
         let i = self.size_for(n);
         if self.decoders[i].is_none() {
-            if self.tight {
-                self.batch_decoders = Default::default();
+            // バッチ側と両方置くとVRAMが足りなくなるので、先に片付ける
+            self.batch_decoders.clear();
+            if self.tight || i == SIZES.len() - 1 {
                 self.decoders = Default::default();
             }
             let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[i], 1);
             let made = new().or_else(|_| {
                 // メモリが足りないのかもしれない。ほかの段階を片付けてもう一度
                 self.tight = true;
-                self.batch_decoders = Default::default();
+                self.batch_decoders.clear();
                 self.decoders = Default::default();
                 new()
             });
@@ -529,31 +530,34 @@ impl Model {
 
     fn batch_decoder(&mut self, tier: usize, batch: usize) -> Result<&mut Decoder> {
         if self.batch_size != batch {
-            self.batch_decoders = Default::default();
+            self.batch_decoders.clear();
             self.batch_size = batch;
         }
-        let i = if self.tight {
-            (tier..SIZES.len()).find(|&j| self.batch_decoders[j].is_some()).unwrap_or(tier)
-        } else {
-            tier
-        };
-        if self.batch_decoders[i].is_none() {
-            if self.tight {
-                self.decoders = Default::default();
-                self.batch_decoders = Default::default();
-            }
-            let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[i], batch);
-            let made = new()
-                .or_else(|_| {
-                    self.tight = true;
-                    self.decoders = Default::default();
-                    self.batch_decoders = Default::default();
-                    new()
-                })
-                .context("モデルを置くメモリを確保できません")?;
-            self.batch_decoders[i] = Some(made);
+        // VRAM を食うので batch = 1 側とは同時に持たない
+        self.decoders = Default::default();
+        if let Some(pos) = self.batch_decoders.iter().position(|(t, _)| *t == tier) {
+            let entry = self.batch_decoders.remove(pos);
+            self.batch_decoders.push(entry);
+            return Ok(&mut self.batch_decoders.last_mut().unwrap().1);
         }
-        Ok(self.batch_decoders[i].as_mut().unwrap())
+        // 大きい段階 (tier >= 2) や tight 時は単独で置き、通常でも最大2つまでに制限する
+        let keep = if self.tight || tier >= 2 { 0 } else { 1 };
+        while self.batch_decoders.len() > keep {
+            self.batch_decoders.remove(0);
+        }
+        if self.batch_decoders.iter().any(|(t, _)| *t >= 2) {
+            self.batch_decoders.clear();
+        }
+        let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[tier], batch);
+        let made = new()
+            .or_else(|_| {
+                self.tight = true;
+                self.batch_decoders.clear();
+                new()
+            })
+            .context("モデルを置くメモリを確保できません")?;
+        self.batch_decoders.push((tier, made));
+        Ok(&mut self.batch_decoders.last_mut().unwrap().1)
     }
 
     fn listen(&mut self, x: &[f32]) -> Result<()> {
