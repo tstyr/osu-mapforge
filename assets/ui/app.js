@@ -199,7 +199,7 @@ function schedule() {
   const m = maps[cur];
   if (m && $("hits").checked) for (let i = lower(m.objects, from - 6000); i < m.objects.length; i++) {
     const o = m.objects[i]; if (o.t >= end) break;
-    if (o.t >= from) hit(at(o.t), kindOf(o.h));
+    if (o.t >= from) hit(at(o.t), kindOf(m.mode === "taiko" && o.h & 2 ? o.h | 8 : o.h)); // taiko では口笛の印もカツ
     if (o.p) for (let k = 1; k <= o.s; k++) { const t = o.t + (o.e - o.t) * k / o.s; if (t >= from && t < end) hit(at(t), kindOf((o.eh || [])[k] || 0)); }
   }
 }
@@ -251,6 +251,38 @@ function drawField() {
 }
 // osu!taiko: ノーツが右から流れてくる
 function drawTaiko(m, t, W, H) {
+  const h = Math.min(150, H * 0.36, W * 0.26), y = H * 0.46, x0 = Math.max(h * 0.62, W * 0.16), pre = (W - x0) / h * 210, X = (at) => x0 + (at - t) / pre * (W - x0), small = h * 0.22, large = h * 0.35;
+  fx.fillStyle = "#1b1638"; fx.fillRect(0, y - h / 2, W, h);
+  fx.fillStyle = "#3d3670"; fx.fillRect(0, y - h / 2, W, 2); fx.fillRect(0, y + h / 2 - 2, W, 2);
+  song.segments.forEach(([t0, b], i) => { // 小節の線
+    const from = Math.max(i ? t0 : -Infinity, t - x0 / (W - x0) * pre), to = Math.min(t + pre, song.segments[i + 1]?.[0] ?? Infinity);
+    for (let k = Math.ceil((from - t0) / (b * 4)); t0 + k * b * 4 < to; k++) fx.fillRect(X(t0 + k * b * 4) - 1, y - h / 2, 2, h);
+  });
+  const ring = (r) => { fx.beginPath(); fx.arc(x0, y, r, 0, 7); fx.stroke(); };
+  fx.strokeStyle = "#8d87b8"; fx.lineWidth = 2; ring(small); ring(large);
+  const colorOf = (o) => o.p ? "#ffc531" : o.spin ? "#ff9d2e" : o.h & 10 ? "#5cb8ea" : "#f0503c";
+  const note = (x, r, c, mark) => {
+    fx.beginPath(); fx.arc(x, y, r, 0, 7); fx.fillStyle = "#fff"; fx.fill(); fx.beginPath(); fx.arc(x, y, r * 0.84, 0, 7); fx.fillStyle = c; fx.fill();
+    fx.fillStyle = "#fff"; fx.font = `700 ${r * 0.95}px 'BIZ UDPGothic','Yu Gothic UI',sans-serif`; fx.textAlign = "center"; fx.textBaseline = "middle"; fx.fillText(mark, x, y + r * 0.05);
+  };
+  // 手前のノーツが上になるよう、遠いものから描く
+  for (let i = lower(m.objects, t + pre * 1.1) - 1, a = lower(m.objects, t - 60000); i >= a; i--) {
+    const o = m.objects[i], r = o.h & 4 ? large : small, c = colorOf(o);
+    if (t >= o.t && t < o.e + 140) { // 叩いた合図
+      const go = Math.max(0, t - (o.e > o.t && t < o.e ? t : o.e)) / 140;
+      fx.globalAlpha = 1 - go; fx.strokeStyle = c; fx.lineWidth = 5; ring(r * (1.15 + go * 0.5)); fx.globalAlpha = 1;
+    }
+    if (o.e <= t) continue;
+    if (o.p) { // 連打
+      const a = X(o.t), b = X(o.e); fx.lineCap = "round";
+      for (const [k, style] of [[2, "#fff"], [1.68, c]]) { fx.beginPath(); fx.moveTo(a, y); fx.lineTo(b, y); fx.strokeStyle = style; fx.lineWidth = r * k; fx.stroke(); }
+      note(a, r, c, "連");
+    } else if (o.spin) { // でんでんは、終わるまで判定枠に留まる
+      const x = Math.max(x0, X(o.t)); note(x, r, c, "風");
+      if (t >= o.t) { fx.beginPath(); fx.arc(x, y, large * 1.1, -Math.PI / 2, -Math.PI / 2 + (o.e - t) / (o.e - o.t) * Math.PI * 2); fx.strokeStyle = c; fx.lineWidth = 6; fx.stroke(); }
+    } else note(X(o.t), r, c, o.h & 10 ? "カ" : "ド");
+  }
+  fx.lineCap = "butt";
 }
 // osu!catch: 果物が上から落ちてくる
 function drawCatch(m, t, W, H) {
