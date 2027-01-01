@@ -9,10 +9,11 @@ pub mod setup;
 pub mod tokens;
 
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Result, bail};
 
-use crate::analysis::FPS;
+use crate::analysis::{FPS, Features};
 use crate::audio::Audio;
 use crate::check;
 use crate::generate::{Made, Options, Song, level_name, quiet_limit, set_breaks, timing_shell};
@@ -42,8 +43,14 @@ pub fn listen_track(audio: &Audio) -> Vec<f32> {
 const TRIAL: f64 = 25.0;
 const TRIAL_SHARE: f64 = 0.92;
 const TRIES: usize = 2;
+/// 狙いとの差がこれ以内なら、指示を直さない
+const CLOSE: f64 = 0.35;
+/// 「★を合わせる」(`Options::careful`) で、全体を作る回数の上限と、作り直しをやめる差
+const CAREFUL_TRIES: usize = 4;
+const CAREFUL_CLOSE: f64 = 0.3;
 /// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない
 const SLOPE: f64 = 0.93;
+const MIN_ASK: f64 = 1.0;
 const MAX_ASK: f64 = 8.0;
 
 /// 曲中では、無音がこれだけ (秒) 続いたらノーツを置かない。短い「止め」は曲の一部とみなす
@@ -59,6 +66,47 @@ pub enum Job {
     Part { start: i32, end: i32, ask: f64 },
 }
 
+/// 同じ曲で分かった (指示, 結果の★)。ほかの難易度を作るとき、試作の代わりにする。
+/// AIは曲と拍と★の指示だけで作るので、ほかの設定 (`Options`) が違っても使ってよい。
+#[derive(Default)]
+pub struct Known {
+    song: Weak<Features>,
+    /// 拍の区間 (始まり, 1拍)
+    beats: Vec<(f64, f64)>,
+    pairs: Vec<(f64, f64)>,
+}
+
+impl Known {
+    const MOST: usize = 16;
+    /// ★がこれより離れた結果は当てにしない。ずれ方は★によって変わることがある
+    const REACH: f64 = 1.5;
+
+    /// song について分かっていること。前と違う曲や拍なら、空から始める。
+    fn of(&mut self, song: &Song) -> &mut Self {
+        let now = Arc::downgrade(&song.features);
+        let beats: Vec<_> = song.tempo.segments.iter().map(|s| (s.time, s.beat_length)).collect();
+        if !self.song.ptr_eq(&now) || self.beats != beats {
+            *self = Self { song: now, beats, pairs: vec![] };
+        }
+        self
+    }
+
+    fn add(&mut self, ask: f64, got: f64) {
+        if !(MIN_ASK < ask && ask < MAX_ASK) {
+            return; // 頭打ちの結果からは、ほかの★での効き方が分からない
+        }
+        if self.pairs.len() == Self::MOST {
+            self.pairs.remove(0);
+        }
+        self.pairs.push((ask, got));
+    }
+
+    /// 狙いに近い結果
+    fn near(&self, stars: f64) -> Vec<(f64, f64)> {
+        self.pairs.iter().copied().filter(|p| (p.1 - stars).abs() < Self::REACH).collect()
+    }
+}
+
 /// 拍はこちらから渡し、ノーツだけをAIに作らせる。
 pub fn make_map(
     model: &mut Model,
@@ -69,38 +117,126 @@ pub fn make_map(
     job: Job,
     log: &dyn Fn(&str),
 ) -> Result<Made> {
+    make_map_knowing(model, song, audio, stars, opt, job, &mut Known::default(), log)
+}
+
+/// `make_map` と同じ。known に覚えたことを、同じ曲の次の難易度で使う。
+#[allow(clippy::too_many_arguments)]
+pub fn make_map_knowing(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    stars: f64,
+    opt: &Options,
+    job: Job,
+    known: &mut Known,
+    log: &dyn Fn(&str),
+) -> Result<Made> {
     let stars = stars.clamp(1.0, 9.0);
     let on = if model.on_gpu() { "" } else { "（CPU）" };
-    let mut run = |ask, range, what: &str| {
-        attempt(model, song, audio, stars, ask, opt, range, &|p| log(&format!("{what}{on} {p}%")))
+    let stop = model.stop.clone();
+    let mut run = |ask, seed, range, what: &str| {
+        let opt = Options { seed, ..opt.clone() };
+        attempt(model, song, audio, stars, ask, &opt, range, &|p| log(&format!("{what}{on} {p}%")))
     };
     if let Job::Part { start, end, ask } = job {
-        return run(ask, Some((start, end)), "AIで作り直し中");
+        return run(ask, opt.seed, Some((start, end)), "AIで作り直し中");
     }
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
-    let share = if trial.is_some() { TRIAL_SHARE } else { 1.0 };
-    let mut tried: Vec<(f64, f64)> = vec![];
-    let mut whole: Option<Made> = None;
-    let mut ask = next_ask(&[], stars);
-    for _ in 0..TRIES {
-        let made = run(ask, trial, "AIで難しさを合わせています")?;
-        let got = made.stars / share;
-        tried.push((ask, got));
-        let miss = (got - stars).abs();
-        if trial.is_none() && whole.as_ref().is_none_or(|w| miss < (w.stars - stars).abs()) {
-            whole = Some(made);
+    let plan = Plan { stars, trial: trial.is_some(), careful: opt.careful };
+    plan.carry_out(known.of(song), &|| stop.load(Relaxed), log, |t| match t.round {
+        None => {
+            let made = run(t.ask, opt.seed, trial, "AIで難しさを合わせています")?;
+            let got = made.stars / TRIAL_SHARE;
+            Ok((made, got))
         }
-        let next = next_ask(&tried, stars);
-        let settled = miss < 0.35 || (next - ask).abs() < 0.3;
-        ask = next;
-        if settled {
-            break;
+        Some(k) => {
+            let nth = if opt.careful || k > 0 { format!("（{}回目）", k + 1) } else { String::new() };
+            let made = run(t.ask, opt.seed.wrapping_add(k as u64), None, &format!("AIで生成中{nth}"))?;
+            let got = made.stars;
+            Ok((made, got))
         }
-    }
-    match whole {
-        Some(m) => Ok(m),
-        None => run(ask, None, "AIで生成中"),
+    })
+}
+
+/// 1回分の頼み方。round は全体を作る何回目か（0 から）、None なら試作。
+struct Try {
+    ask: f64,
+    round: Option<usize>,
+}
+
+/// 狙いの★に近いものを作る段取り。
+struct Plan {
+    stars: f64,
+    /// 先に一部を試作する
+    trial: bool,
+    careful: bool,
+}
+
+impl Plan {
+    /// run は頼んだとおりに作り、できたものと、曲全体にしたときの★を返す。
+    fn carry_out<T>(
+        &self,
+        known: &mut Known,
+        stopped: &dyn Fn() -> bool,
+        log: &dyn Fn(&str),
+        mut run: impl FnMut(Try) -> Result<(T, f64)>,
+    ) -> Result<T> {
+        let stars = self.stars;
+        let near = known.near(stars);
+        let mut ask = next_ask(&near, stars);
+        let mut tried = vec![];
+        for _ in 0..if self.trial && near.is_empty() { TRIES } else { 0 } {
+            let got = run(Try { ask, round: None })?.1;
+            tried.push((ask, got));
+            let next = next_ask(&tried, stars);
+            let settled = (got - stars).abs() < CLOSE || (next - ask).abs() < 0.3;
+            ask = next;
+            if settled {
+                break;
+            }
+        }
+        tried.iter().for_each(|t| known.add(t.0, t.1));
+
+        let (rounds, close) = match (self.careful, self.trial) {
+            (true, _) => (CAREFUL_TRIES, CAREFUL_CLOSE),
+            (_, true) => (1, CLOSE),
+            _ => (TRIES, CLOSE),
+        };
+        let mut best: Option<(T, f64, usize)> = None;
+        let mut again = false;
+        for k in 0..rounds {
+            let (made, got) = match (run(Try { ask, round: Some(k) }), &best) {
+                (Ok(v), _) => v,
+                (Err(e), None) => return Err(e),
+                // できているものは捨てない
+                (Err(_), Some(_)) if stopped() => break,
+                (Err(e), Some(_)) => {
+                    log(&format!("作り直しに失敗しました: {e:#}"));
+                    break;
+                }
+            };
+            known.add(ask, got);
+            tried.push((ask, got));
+            let miss = (got - stars).abs();
+            if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
+                best = Some((made, got, k));
+            }
+            let next = next_ask(&tried, stars);
+            // 指示を変えられないのに大きく外れているなら、この曲では届かない
+            let stuck = (next - ask).abs() < if self.careful { 0.05 } else { 0.3 };
+            if k + 1 == rounds || miss < close || stuck && (!self.careful || miss > 1.0) {
+                break;
+            }
+            log(&format!("{}回目は ★{got:.2} でした。★{stars} に近づくよう作り直します", k + 1));
+            (ask, again) = (next, true);
+        }
+        let (made, got, k) = best.unwrap();
+        if again {
+            log(&format!("{}回目の ★{got:.2} を使います", k + 1));
+        }
+        Ok(made)
     }
 }
 
@@ -108,7 +244,7 @@ pub fn make_map(
 /// 効き方の傾きは測定値に固定し、曲ごとのずれだけを平均から求める。
 fn next_ask(tried: &[(f64, f64)], stars: f64) -> f64 {
     let shift = tried.iter().map(|t| t.1 - SLOPE * t.0).sum::<f64>() / tried.len().max(1) as f64;
-    ((stars - shift) / SLOPE).clamp(1.0, MAX_ASK)
+    ((stars - shift) / SLOPE).clamp(MIN_ASK, MAX_ASK)
 }
 
 /// いちばん盛り上がる所（ms）
@@ -437,6 +573,98 @@ mod tests {
         assert!(check::stars(&none.beatmap).unwrap() < 1.0); // 空でも計算できる
         let new = splice(&s, &old, &none, 36_500, 39_500).unwrap();
         assert_eq!(new.beatmap.objects, old.beatmap.objects[..2]);
+    }
+
+    type Asked = Vec<(f64, Option<usize>)>;
+
+    /// 狙い stars に対し、results の順に結果が出たときの進み方: (頼み方の列, 選ばれた回, ログ)
+    fn carry_out(
+        plan: Plan,
+        known: &mut Known,
+        stopped: bool,
+        results: &[Result<f64, &'static str>],
+    ) -> (Asked, Result<f64>, Vec<String>) {
+        let (mut asked, logs) = (vec![], std::cell::RefCell::new(vec![]));
+        let made = plan.carry_out(known, &|| stopped, &|l| logs.borrow_mut().push(l.to_string()), |t| {
+            asked.push((t.ask, t.round));
+            let got = results[asked.len() - 1].map_err(|e| anyhow::anyhow!(e))?;
+            Ok((got, got))
+        });
+        (asked, made, logs.into_inner())
+    }
+
+    #[test]
+    fn careful_tries_until_close() {
+        let go = |careful, stopped, results: &[_]| {
+            let plan = Plan { stars: 4.0, trial: true, careful };
+            let (asked, made, logs) = carry_out(plan, &mut Known::default(), stopped, results);
+            (asked, made.ok(), logs)
+        };
+        // ふだんは、全体を作るのは1回だけ
+        let (asked, made, logs) = go(false, false, &[Ok(4.1), Ok(5.5)]);
+        assert_eq!((asked.len(), made, logs.len()), (2, Some(5.5), 0));
+        // 近くなったらやめる。高く出たら、次は低く頼む
+        let (asked, made, logs) = go(true, false, &[Ok(4.1), Ok(5.0), Ok(3.9), Ok(4.0)]);
+        assert_eq!((asked.len(), made), (3, Some(3.9)));
+        assert_eq!(asked.iter().map(|a| a.1).collect::<Vec<_>>(), [None, Some(0), Some(1)]);
+        assert!(asked[2].0 < asked[1].0 - 0.3, "{asked:?}");
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        // 近づかなくても決まった回数でやめて、いちばん近いものを使う
+        let (asked, made, _) = go(true, false, &[Ok(4.1), Ok(5.0), Ok(3.5), Ok(5.0), Ok(3.0), Ok(4.0)]);
+        assert_eq!((asked.len(), made), (1 + CAREFUL_TRIES, Some(3.5)));
+        // 途中の失敗や中止では、できているものを返す
+        for stopped in [false, true] {
+            let (asked, made, _) = go(true, stopped, &[Ok(4.1), Ok(5.0), Err("だめ")]);
+            assert_eq!((asked.len(), made), (3, Some(5.0)));
+        }
+        // まだ何もできていなければ、失敗は失敗
+        assert_eq!(go(true, false, &[Ok(4.1), Err("だめ")]).1, None);
+        assert_eq!(go(true, false, &[Err("だめ")]).1, None);
+    }
+
+    #[test]
+    fn careful_gives_up_on_the_impossible() {
+        // 指示の上限でも大きく足りない
+        let plan = || Plan { stars: 8.5, trial: false, careful: true };
+        let (asked, made, _) = carry_out(plan(), &mut Known::default(), false, &[Ok(6.0), Ok(6.5)]);
+        assert_eq!((asked, made.unwrap()), (vec![(MAX_ASK, Some(0))], 6.0));
+        // 少しの差なら、運で届くことがあるので続ける
+        let (asked, ..) = carry_out(plan(), &mut Known::default(), false, &[Ok(7.8), Ok(8.3)]);
+        assert_eq!(asked, [(MAX_ASK, Some(0)), (MAX_ASK, Some(1))]);
+    }
+
+    #[test]
+    fn short_songs_learn_from_the_whole() {
+        let plan = Plan { stars: 4.0, trial: false, careful: false };
+        let (asked, made, _) = carry_out(plan, &mut Known::default(), false, &[Ok(3.0), Ok(3.2), Ok(4.0)]);
+        assert_eq!((asked.len(), made.unwrap()), (2, 3.2));
+    }
+
+    #[test]
+    fn known_belongs_to_one_song() {
+        let s = song_with_rests();
+        let mut k = Known::default();
+        (0..40).for_each(|i| k.of(&s).add(2.0 + i as f64 / 10.0, 3.0));
+        k.add(MAX_ASK, 5.0); // 頭打ちのものは覚えない
+        assert_eq!((k.pairs.len(), k.pairs[Known::MOST - 1].0), (Known::MOST, 5.9));
+        assert_eq!(k.of(&s.clone()).pairs.len(), Known::MOST);
+        // 拍を変えたら使わない
+        let other = s.clone().with_tempo(Hints { bpm: Some(120.0), ..Default::default() });
+        assert!(k.of(&other).pairs.is_empty());
+        k.add(3.0, 3.0);
+        // 中身が同じでも、別に読み込んだ曲では使わない
+        assert!(k.of(&song_with_rests()).pairs.is_empty());
+
+        // 覚えがあれば試作をせず、その分を見込んで頼む
+        k.add(4.0, 3.0);
+        let plan = Plan { stars: 4.0, trial: true, careful: false };
+        let (asked, ..) = carry_out(plan, &mut k, false, &[Ok(4.0)]);
+        assert_eq!(asked, [(next_ask(&[(4.0, 3.0)], 4.0), Some(0))]);
+        assert_eq!(k.pairs.len(), 2);
+        // 離れた★の結果しかなければ、試作から始める
+        let plan = Plan { stars: 6.0, trial: true, careful: false };
+        let (asked, ..) = carry_out(plan, &mut k, false, &[Ok(6.0), Ok(6.0)]);
+        assert_eq!(asked[0], (next_ask(&[], 6.0), None));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use anyhow::{Result, bail};
 
-use crate::ai::{self, Device, Job, Model};
+use crate::ai::{self, Device, Job, Known, Model};
 use crate::background;
 use crate::generate::{self, Engine, Hints, Made, Options, Song, red_lines, splice};
 use crate::osufile::{Beatmap, TimingPoint, pack_osz, safe_name};
@@ -70,11 +70,12 @@ pub struct Maker {
     pub device: Device,
     pub stop: Arc<AtomicBool>,
     model: Option<Model>,
+    known: Known,
 }
 
 impl Maker {
     pub fn new(device: Device, stop: Arc<AtomicBool>) -> Self {
-        Self { device, stop, model: None }
+        Self { device, stop, model: None, known: Known::default() }
     }
 
     /// GPU のメモリを空ける。
@@ -83,11 +84,19 @@ impl Maker {
     }
 
     /// AIに作らせる。GPUの計算が途中で失敗したら、CPUで最初からやり直す。
-    fn with_ai(&mut self, log: &dyn Fn(&str), run: impl Fn(&mut Model) -> Result<Made>) -> Result<Made> {
+    fn with_ai(
+        &mut self,
+        log: &dyn Fn(&str),
+        mut run: impl FnMut(&mut Model) -> Result<Made>,
+    ) -> Result<Made> {
         let m = self.model(self.device, log)?;
         let e = match run(m) {
             Err(e) if m.broken => e,
-            done => return done,
+            done => {
+                // 壊れる前にできたものを返すこともある
+                self.model.take_if(|m| m.broken);
+                return done;
+            }
         };
         let on_gpu = m.on_gpu();
         self.model = None; // 壊れたものを使い回さない
@@ -118,7 +127,12 @@ impl Maker {
             bail!("中止しました");
         }
         if opt.engine == Engine::Ai {
-            return self.with_ai(log, |m| ai::make_map(m, &p.song, &p.listen, stars, opt, Job::Whole, log));
+            let mut known = std::mem::take(&mut self.known);
+            let made = self.with_ai(log, |m| {
+                ai::make_map_knowing(m, &p.song, &p.listen, stars, opt, Job::Whole, &mut known, log)
+            });
+            self.known = known;
+            return made;
         }
         generate::make_map(&p.song, stars, opt, log)
     }
@@ -183,6 +197,13 @@ mod tests {
         k.rest();
         assert!(k.with_ai(&|_| {}, |_| Err(anyhow!("中止しました"))).is_err());
         assert!(k.model.as_ref().unwrap().on_gpu());
+
+        // 途中で壊れても、できたものがあればそれを返し、壊れたモデルは捨てる
+        let saved = |m: &mut Model| {
+            m.broken = true;
+            Ok(made())
+        };
+        assert!(k.with_ai(&|_| {}, saved).is_ok() && k.model.is_none());
 
         // GPU を名指ししたときは、勝手に CPU へ移らない
         let id = ai::gpu::best(&ai::gpu::list()).unwrap().id;
