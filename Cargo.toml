@@ -17,6 +17,7 @@ realfft = "3.5"
 rosu-pp = "4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+md-5 = "0.10"
 sha2 = "0.10"
 symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "alac"] }
 symphonia-adapter-libopus = "0.3"
@@ -26,9 +27,10 @@ vorbis_rs = "0.5"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml", "half", "api-24"] }
 ndarray = "0.17"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.101", features = ["Globalization", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
+windows = { version = "0.101", features = ["Globalization", "Win32_System_Com", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.dev]
 opt-level = 2
