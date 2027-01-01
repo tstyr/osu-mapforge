@@ -228,7 +228,7 @@ fn works(e: &Encoder, stop: &AtomicBool) -> bool {
     let mut cmd = Command::new(app().join("ffmpeg/ffmpeg.exe"));
     cmd.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=0.5"]);
     cmd.args(e.args.split_whitespace()).args(["-f", "null", "-"]);
-    // 入れた直後は、ウイルス対策ソフトの検査で起動に時間がかかる
+    // ふだんは1秒ほどだが、PCが混んでいると何倍もかかる
     watch(cmd, Duration::from_secs(60), stop, &mut |_| {}).is_ok_and(|r| r.ok)
 }
 
