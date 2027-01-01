@@ -11,19 +11,19 @@ const REFINE: i32 = 2;
 
 /// 1つの点（円、スライダーの頭・途中・終わりなど）
 #[derive(Clone, Debug)]
-struct Group {
-    kind: Kind,
-    time: Option<i32>,
+pub(super) struct Group {
+    pub kind: Kind,
+    pub time: Option<i32>,
     at: P,
     column: Option<i32>,
-    new_combo: bool,
+    pub new_combo: bool,
     /// (効果音, 通常音, 追加音)
-    sounds: Vec<(i32, i32, i32)>,
-    volumes: Vec<i32>,
-    speed: Option<f64>,
+    pub sounds: Vec<(i32, i32, i32)>,
+    pub volumes: Vec<i32>,
+    pub speed: Option<f64>,
 }
 
-fn groups(events: &[Event], reds: &[TimingPoint]) -> Vec<Group> {
+pub(super) fn groups(events: &[Event], reds: &[TimingPoint]) -> Vec<Group> {
     let empty = Group {
         kind: Kind::Circle,
         time: None,
@@ -123,7 +123,7 @@ fn resnap(time: i32, reds: &[TimingPoint], divisor: i32) -> i32 {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Change {
+pub(super) enum Change {
     Speed(f64),
     Volume(i32),
     Kiai(bool),
@@ -139,8 +139,11 @@ pub fn assemble(shell: &Beatmap, events: &[Event], kiai: &[(f64, f64)]) -> Beatm
         changes.extend([(ms(a), Change::Kiai(true)), (ms(b), Change::Kiai(false))]);
     }
     if bm.game() == Mode::Taiko {
-        bm.objects = taiko::notes(events, &bm.timing);
+        let (notes, with) = taiko::notes(events, &bm.timing);
+        bm.objects = notes;
+        changes.extend(with);
         add_green_lines(&mut bm, changes);
+        crate::taiko::fit_rolls(&mut bm);
         return bm;
     }
     if let Some(keys) = bm.keys() {

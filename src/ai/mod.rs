@@ -400,12 +400,15 @@ fn silences(song: &Song) -> Vec<(f64, f64)> {
 /// 無音の所にあるノーツを除き、無音へはみ出すものを縮める。last は曲の長さ (ms)。
 fn clear_silence(bm: &mut Beatmap, silent: &[(f64, f64)], last: f64) {
     let mut combo = false; // 除いたノーツがコンボの頭だった
+    let taiko = bm.game() == Mode::Taiko;
     for mut o in std::mem::take(&mut bm.objects) {
         let (head, end) = (o.time as f64, o.end() as f64);
         let quiet = silent.iter().map(|s| s.0).filter(|a| *a >= head).fold(f64::MAX, f64::min);
         let mut keep = !silent.iter().any(|s| s.0 < head && head < s.1);
         if keep && end > quiet {
-            if matches!(o.kind, Kind::Spinner | Kind::Hold) {
+            if taiko && o.kind == Kind::Slider {
+                crate::taiko::cut_short(&mut o, bm.red_at(quiet), quiet);
+            } else if matches!(o.kind, Kind::Spinner | Kind::Hold) {
                 let red = bm.red_at(quiet);
                 let tick = red.beat_length / 4.0;
                 let to = red.time + ((quiet - red.time) / tick).floor() * tick;
@@ -431,6 +434,9 @@ fn clear_silence(bm: &mut Beatmap, silent: &[(f64, f64)], last: f64) {
             o.new_combo = std::mem::take(&mut combo);
             bm.objects.push(o);
         }
+    }
+    if taiko {
+        crate::taiko::fit_rolls(bm);
     }
 }
 
@@ -601,6 +607,30 @@ mod tests {
     }
 
     #[test]
+    fn drumrolls_stop_at_silence() {
+        let s = song_with_rests();
+        let cut = |rolls: &[(i32, i32)]| {
+            let roll = |r: &(i32, i32)| HitObject { hitsound: 4, ..held(Kind::Slider, r.0, r.1) };
+            let timing = vec![TimingPoint::red(0.0, 400.0, 4)];
+            let objects = rolls.iter().map(roll).collect();
+            let mut bm = Beatmap { mode: 1, objects, timing, ..Default::default() };
+            clear_silence(&mut bm, &silences(&s), s.features.duration * 1000.0);
+            // 縮めた後の長さも速さと合う
+            assert_eq!(check::problems(&bm, 40_000.0), [""; 0]);
+            assert!(bm.objects.iter().all(|o| o.hitsound == 4));
+            bm.objects.iter().map(|o| (o.time, o.kind, o.end())).collect::<Vec<_>>()
+        };
+        // 無音の手前の拍で終える。無音で始まるものは置かない
+        let left = cut(&[(10_000, 15_000), (13_000, 18_000), (20_000, 22_000), (35_000, 39_500)]);
+        assert_eq!(left.iter().map(|o| o.0).collect::<Vec<_>>(), [10_000, 20_000, 35_000]);
+        assert!(left.iter().all(|o| o.1 == Kind::Slider && o.2 % 100 == 0), "{left:?}");
+        assert!((11_600..=12_400).contains(&left[0].2) && left[1].2 == 22_000, "{left:?}");
+        assert!((35_600..=36_400).contains(&left[2].2), "{left:?}");
+        // 短すぎるものは頭だけ残す
+        assert_eq!(cut(&[(11_900, 15_000)]), [(11_900, Kind::Circle, 11_900)]);
+    }
+
+    #[test]
     fn combo_survives_the_loss_of_its_head() {
         let s = song_with_rests();
         let note = |t, new_combo| HitObject { new_combo, ..HitObject::circle(t, 0, 0) };
@@ -758,6 +788,7 @@ mod tests {
         replay("tests/data/ai_replay.npz", "clip2", Mode::Std);
         replay("tests/data/mania_replay.npz", "mania4", Mode::Mania(4));
         replay("tests/data/mania_replay.npz", "mania7", Mode::Mania(7));
+        replay("tests/data/taiko_replay.npz", "taiko", Mode::Taiko);
         replay("tests/data/catch_replay.npz", "catch", Mode::Catch);
         let more = ".local/golden/replay_full.npz"; // 手元にだけある長い記録
         if std::path::Path::new(more).exists() {
