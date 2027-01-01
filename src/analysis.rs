@@ -1,5 +1,6 @@
 //! 曲の解析: 打点の強さ、BPM と拍の位置。
 
+use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
 use rayon::prelude::*;
@@ -135,13 +136,13 @@ pub fn extract(y: &[f32]) -> Features {
 // ---- テンポ -------------------------------------------------------------------
 
 /// time から先は beat_length 秒ごとに拍が来る。time は小節の頭。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Segment {
     pub time: f64,
     pub beat_length: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tempo {
     pub segments: Vec<Segment>,
     /// 1 に近いほどテンポが一定

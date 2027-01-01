@@ -14,6 +14,7 @@ mod placement;
 pub mod project;
 pub mod rhythm;
 pub mod roman;
+mod store;
 pub mod style;
 pub mod video;
 pub mod web;

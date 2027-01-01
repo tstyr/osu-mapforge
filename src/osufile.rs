@@ -5,6 +5,7 @@ use std::io::{Read, Write as _};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 pub const WIDTH: f64 = 512.0;
 pub const HEIGHT: f64 = 384.0;
@@ -14,7 +15,7 @@ const TAU: f64 = std::f64::consts::TAU;
 
 pub type P = (f64, f64);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimingPoint {
     pub time: f64,
     /// 赤線: 1拍の長さ(ms)。緑線: -100/SV倍率
@@ -36,14 +37,14 @@ impl TimingPoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Circle,
     Slider,
     Spinner,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HitObject {
     pub time: i32,
     pub x: i32,
@@ -89,7 +90,8 @@ impl HitObject {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Beatmap {
     pub title: String,
     pub artist: String,

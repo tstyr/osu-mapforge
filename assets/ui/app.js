@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#ff8caa", "#78c8ff", "#ffd76e", "#96ebaa"];
 const LEVELS = [["Easy", 1.7], ["Normal", 2.3], ["Hard", 3.4], ["Insane", 4.7], ["Extra", 5.8]];
-let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false, making = false;
+let song = null, maps = [], cur = 0, sel = null, busy = false, aiReady = false, videoReady = false, making = false;
 
 // ---- 通信 ------------------------------------------------------------------
 async function api(path, opt) {
@@ -45,16 +45,20 @@ function during(text, fn, quick) {
 function sync() {
   const on = !!song && !busy;
   for (const id of ["timing", "how"]) $(id).disabled = !on;
-  $("title").disabled = $("artist").disabled = !on;
+  for (const id of ["title", "artist", "titleAscii", "artistAscii", "backPick", "backClear"]) $(id).disabled = !on;
+  $("other").hidden = !song; $("other").disabled = busy;
+  for (const b of $("names").querySelectorAll(".drop-map")) b.disabled = busy;
   $("redo").disabled = busy;
   $("redo").hidden = !(sel && maps.length);
-  $("get").hidden = !maps.length || busy;
+  $("get").hidden = $("video").hidden = !maps.length || busy;
+  $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? "譜面を作る" : song.stale ? "今の拍で作り直す" : "追加する";
   $("app").dataset.state = song || busy ? "ready" : "empty";
   $("score").hidden = !song;
   const eng = document.querySelector("[name=engine]:checked").value;
   $("styleRow").hidden = eng !== "style";
   $("aiSetup").hidden = eng !== "ai" || aiReady;
-  $("make").hidden = eng === "ai" && !aiReady;
+  $("carefulRow").hidden = eng !== "ai";
+  document.querySelector(".actions").hidden = eng === "ai" && !aiReady;
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
   $("stop").hidden = !making;
 }
@@ -69,11 +73,48 @@ function load(file) {
   return during("曲を読み込んでいます", async () => {
     stop(); checkSize([file]);
     const s = await wait(await api("/api/song", { method: "POST", headers: { "X-Filename": encodeURIComponent(file.name) }, body: file }));
-    const raw = await (await fetch(`/api/song/${s.id}/audio`)).arrayBuffer();
-    buffer = await ctx.decodeAudioData(raw);
-    maps = []; cur = 0; sel = null; pausedAt = 0;
-    setSong(s); $("title").value = s.title; $("artist").value = s.artist;
+    await show(s);
   });
+}
+// 曲と譜面の全部を受け取って表示する
+async function show(v) {
+  const raw = await (await call(`/api/song/${v.song.id}/audio`)).arrayBuffer();
+  buffer = await ctx.decodeAudioData(raw);
+  sel = null; pausedAt = 0; song = null;
+  setAll(v); setNames(v.song); setBack(v.song.background);
+  $("more").open = !song.title_ascii || !song.artist_ascii;
+}
+// v.added があれば、いま作った中で一番難しいものを選ぶ。なければ選んでいたものを保つ
+function setAll(v) {
+  const pick = v.added?.at(-1) ?? maps[cur]?.id;
+  maps = v.maps.map(number); cur = maps.findIndex((m) => m.id === pick); if (cur < 0) cur = Math.max(0, maps.length - 1);
+  setSong(v.song);
+}
+function setNames(n) {
+  Object.assign(song, { title: n.title, artist: n.artist, title_ascii: n.title_ascii, artist_ascii: n.artist_ascii });
+  $("title").value = n.title; $("artist").value = n.artist; $("titleAscii").value = n.title_ascii; $("artistAscii").value = n.artist_ascii;
+  $("moreText").textContent = `英字の名前と背景: ${n.artist_ascii || "Unknown"} - ${n.title_ascii || "Untitled"}`;
+}
+function setBack(on) {
+  song.background = on; $("backImage").hidden = $("backClear").hidden = !on; $("backNone").hidden = on;
+  if (on) $("backImage").src = `/api/song/${song.id}/background?${Date.now()}`; else $("backImage").removeAttribute("src");
+}
+const rename = () => during("名前を変えています", async () => {
+  const q = { title: $("title").value, artist: $("artist").value, title_ascii: $("titleAscii").value, artist_ascii: $("artistAscii").value };
+  try { setNames(await post(`/api/song/${song.id}/names`, q)); } catch (e) { setNames(song); throw e; }
+}, true);
+
+async function listSongs() {
+  const all = await api("/api/songs");
+  $("recent").hidden = !all.length;
+  $("songs").replaceChildren(...all.map((s) => {
+    const li = document.createElement("li"), open = document.createElement("button"), del = document.createElement("button"), t = document.createElement("b"), d = document.createElement("small");
+    t.textContent = s.title; d.textContent = `${s.artist}、${s.stars.length ? s.stars.map((x) => `★${x.toFixed(1)}`).join(" ") : "譜面なし"}`;
+    open.type = del.type = "button"; open.className = "open"; open.append(t, d); del.textContent = "×"; del.title = "消す"; del.setAttribute("aria-label", `${s.title} を消す`);
+    open.onclick = () => during("前の続きを開いています", async () => show(await api(`/api/song/${s.id}`)));
+    del.onclick = () => { if (confirm(`「${s.title}」と、作った譜面${s.stars.length}個を消します。元には戻せません。`)) during("消しています", async () => { await api(`/api/song/${s.id}`, { method: "DELETE" }); await listSongs(); }); };
+    li.append(open, del); return li;
+  }));
 }
 function setSong(s) {
   song = s;
@@ -81,12 +122,12 @@ function setSong(s) {
   $("tempoNote").textContent = s.segments.length > 1
     ? `途中でテンポが変わる曲です（${s.segments.length}区間）。BPMを書き換えると一定の速さとして扱います。`
     : "拍の音を鳴らして、曲と合っているか聴いてみてください。";
+  if (s.stale) $("tempoNote").textContent = "拍を変えました。今ある譜面は前の拍のままです。作り直すと入れ替わります。";
   listMaps();
 }
 // ボタンの分は、順番が来てから今の値で計算する（続けて押した分も全部効くように）
 const setTempo = (q) => during("拍を直しています", async () => {
   setSong(await post(`/api/song/${song.id}/tempo`, { div: $("triple").checked ? 3 : 4, ...(typeof q === "function" ? q() : q) }));
-  if (maps.length) $("tempoNote").textContent = "拍を変えました。「譜面を作る」を押すと譜面に反映されます。";
 }, true);
 const manual = () => ({ bpm: +$("bpm").value, offset: +$("offset").value });
 
@@ -221,9 +262,12 @@ strip.addEventListener("keydown", (e) => { const d = { ArrowLeft: -2000, ArrowRi
 function number(m) { let n = 0, c = -1; for (const o of m.objects) { if (o.nc || c < 0) { n = 0; c++; } o.n = ++n; o.ci = c; } return m; }
 function listMaps() {
   $("names").replaceChildren(...maps.map((m, i) => {
-    const b = document.createElement("button"); b.type = "button"; b.setAttribute("aria-pressed", i === cur);
+    const row = document.createElement("div"), b = document.createElement("button"), x = document.createElement("button"), h = document.createElement("span");
+    b.type = x.type = "button"; b.setAttribute("aria-pressed", i === cur); b.title = `${m.name}（${m.how}、狙い ★${m.target}）`; h.textContent = m.how;
+    x.className = "drop-map"; x.textContent = "×"; x.title = "この譜面を消す"; x.setAttribute("aria-label", `${m.name} を消す`); x.disabled = busy;
+    x.onclick = () => { if (confirm(`${m.name} ★${m.stars.toFixed(2)} を消します。元には戻せません。`)) during("消しています", async () => setAll(await api(`/api/song/${song.id}/map/${m.id}`, { method: "DELETE" }))); };
     const s = document.createElement("span"); s.textContent = m.name; const v = document.createElement("span"); v.textContent = `★${m.stars.toFixed(2)}`;
-    b.append(s, v); b.onclick = () => { cur = i; listMaps(); }; return b;
+    b.append(s, h, v); b.onclick = () => { cur = i; listMaps(); }; row.append(b, x); return row;
   }));
   const m = maps[cur];
   $("info").textContent = m ? `${m.objects.length}ノーツ、AR${m.ar}、OD${m.od}、全部300なら${m.pp}pp相当${m.issues.length ? `。注意 ${m.issues.length}件: ${m.issues[0]}` : ""}` : "";
@@ -258,7 +302,7 @@ addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.ad
 addEventListener("dragleave", () => $("drop").classList.remove("over"));
 addEventListener("drop", (e) => {
   e.preventDefault(); $("drop").classList.remove("over"); const all = e.dataTransfer.files; if (!all.length) return;
-  if ($("learn").open) $("learnFiles").files = all; else load(all[0]);
+  if ($("learn").open) $("learnFiles").files = all; else if (song && all[0].type.startsWith("image/")) setBackground(all[0]); else load(all[0]);
 });
 $("play").onclick = () => (playing ? stop() : play());
 addEventListener("keydown", (e) => { if (e.code === "Space" && song && !/INPUT|SELECT|BUTTON|A/.test(e.target.tagName)) { e.preventDefault(); playing ? stop() : play(); } });
@@ -280,20 +324,37 @@ const long = (fn) => during("始めています", async () => {
 });
 $("stop").onclick = () => { $("stop").disabled = true; post("/api/stop", {}); };
 $("aiGo").onclick = () => long(async () => { await wait(await post("/api/ai", {})); await status(); });
-const names = () => ({ title: $("title").value, artist: $("artist").value });
-$("make").onclick = () => long(async () => {
-  const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, ...names() };
-  maps = (await wait(await post(`/api/song/${song.id}/make`, q))).map(number); cur = maps.length - 1; sel = null;
-  listMaps();
+for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).onchange = rename;
+$("other").onclick = () => during("曲を閉じています", async () => {
+  stop(); song = buffer = null; maps = []; cur = 0; sel = null;
+  for (const id of ["title", "artist", "titleAscii", "artistAscii"]) $(id).value = "";
+  await listSongs();
 });
+$("backPick").onclick = () => $("backFile").click();
+$("backFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) setBackground(f); };
+const setBackground = (f) => during("背景を入れています", async () => { checkSize([f]); await api(`/api/song/${song.id}/background`, { method: "POST", body: f }); setBack(true); });
+$("backClear").onclick = () => during("背景を外しています", async () => { await api(`/api/song/${song.id}/background`, { method: "DELETE" }); setBack(false); });
+const make = (replace) => long(async () => {
+  const q = { engine: document.querySelector("[name=engine]:checked").value, style: $("style").value, stars: [...chosen.values()], density: +$("density").value, careful: $("careful").checked, replace };
+  let v;
+  // 失敗しても、途中までできた譜面は残っている
+  try { v = await wait(await post(`/api/song/${song.id}/make`, q)); } catch (e) { setAll(await api(`/api/song/${song.id}`)); throw e; }
+  sel = null; setAll(v); if (v.trouble) throw new Error(v.trouble);
+});
+$("make").onclick = () => make(false);
+$("remake").onclick = () => { if (confirm(`今ある${maps.length}個の譜面を、新しく作るものと入れ替えます。`)) make(true); };
 $("get").onclick = () => during("まとめています", async () => {
-  const r = await call(`/api/song/${song.id}/osz`, json(names()));
-  const a = document.createElement("a"), url = URL.createObjectURL(await r.blob());
-  a.href = url; a.download = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("filename*=UTF-8''")[1] || "map.osz"); a.click();
+  const r = await call(`/api/song/${song.id}/osz`, { method: "POST" }), url = URL.createObjectURL(await r.blob());
+  save(url, decodeURIComponent((r.headers.get("Content-Disposition") || "").split("filename*=UTF-8''")[1] || "map.osz"));
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 });
+function save(url, name = "") { const a = document.createElement("a"); a.href = url; a.download = name; a.click(); }
+$("video").onclick = () => {
+  if (!videoReady && !confirm("最初の1回だけ、動画を作る道具（danser、約35MB）をダウンロードします。よろしいですか？")) return;
+  long(async () => { try { save(`/api/video/${(await wait(await post(`/api/song/${song.id}/video/${maps[cur].id}`, {}))).video}`); } finally { await status(); } });
+};
 $("redo").onclick = () => long(async () => {
-  maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { index: cur, start: sel[0], end: sel[1] }))); listMaps();
+  maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { map: maps[cur].id, start: sel[0], end: sel[1] }))); listMaps();
 });
 $("learnOpen").onclick = () => { $("learnError").hidden = true; $("learn").showModal(); };
 $("learnCancel").onclick = () => $("learn").close();
@@ -317,8 +378,8 @@ function setStyles(list, pick) {
 }
 async function status() {
   const s = await api("/api/status");
-  aiReady = s.ai; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  aiReady = s.ai; videoReady = s.video; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }
-status(); sync(); frame();
+status(); listSongs(); sync(); frame();

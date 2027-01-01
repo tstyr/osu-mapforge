@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::analysis::{self, FPS, Features, METER, Tempo};
 use crate::audio;
@@ -109,7 +110,8 @@ impl Song {
     }
 }
 
-fn quiet_limit(f: &Features) -> f32 {
+/// これ以下の音量 (dB) は無音とみなす。
+pub(crate) fn quiet_limit(f: &Features) -> f32 {
     quantile(&f.loud, 0.9) as f32 - 32.0
 }
 
@@ -166,7 +168,7 @@ fn find_kiai(f: &Features, tempo: &Tempo) -> Vec<(f64, f64)> {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Engine {
     /// A: ルールだけ
     Rule,
@@ -176,9 +178,11 @@ pub enum Engine {
     Ai,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub engine: Engine,
+    #[serde(skip)]
     pub style: Option<Arc<Style>>,
     pub seed: u64,
     /// ノーツ量の倍率
@@ -204,7 +208,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Made {
     pub beatmap: Beatmap,
     pub stars: f64,

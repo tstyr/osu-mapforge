@@ -34,6 +34,13 @@ impl Project {
         })
     }
 
+    /// いまの拍で作った譜面か。拍を変える前の譜面とは、つないだり混ぜたりできない。
+    pub fn fits(&self, b: &Beatmap) -> bool {
+        let beats = |t: &TimingPoint| (t.time, t.beat_length);
+        let now = red_lines(&self.song.tempo);
+        b.timing.iter().filter(|t| t.uninherited).map(beats).eq(now.iter().map(beats))
+    }
+
     /// (ファイル名, 中身)。同じ名前の難易度には番号を付けて区別する。
     pub fn package<'a>(&self, maps: impl IntoIterator<Item = &'a Made>) -> Result<(String, Vec<u8>)> {
         let mut out: Vec<Beatmap> = vec![];

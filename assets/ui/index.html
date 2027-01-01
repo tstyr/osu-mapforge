@@ -11,12 +11,16 @@
 <main id="app" data-state="empty">
   <section class="stage" aria-label="プレビュー">
     <canvas id="field"></canvas>
+    <div class="start" id="start">
     <label class="drop" id="drop">
       <input type="file" id="file" accept="audio/*,.mp3,.ogg,.wav,.flac,.m4a,.opus">
       <span class="ring" aria-hidden="true">1</span>
       <strong>曲をここに落とす</strong>
       <span>クリックして選んでもOK。mp3、ogg、wav、flac、m4a に対応</span>
     </label>
+    <section class="recent" id="recent" aria-label="前に作った曲" hidden><h2>前の続き</h2><ul id="songs"></ul></section>
+    </div>
+    <button type="button" class="other" id="other" hidden>別の曲を開く</button>
     <div class="busy" id="busy" role="status" hidden><span id="busyText"></span><button type="button" id="stop" hidden>やめる</button></div>
   </section>
 
@@ -24,6 +28,17 @@
     <header>
       <input id="title" class="title" aria-label="曲名" placeholder="曲名" disabled>
       <input id="artist" class="artist" aria-label="アーティスト" placeholder="アーティスト" disabled>
+      <details id="more">
+        <summary id="moreText">英字の名前と背景</summary>
+        <label class="latin">曲名<input id="titleAscii" placeholder="英字の曲名（空だと Untitled）" maxlength="200" disabled></label>
+        <label class="latin">アーティスト<input id="artistAscii" placeholder="英字の名前" maxlength="200" disabled></label>
+        <p class="hint">osu! の英字表示と検索に使われます。空にすると、かなから自動で付けます。</p>
+        <div class="row back">
+          <img id="backImage" alt="いまの背景" hidden><span class="hint" id="backNone">背景なし</span>
+          <button type="button" id="backPick">背景を選ぶ</button><button type="button" id="backClear" hidden>外す</button>
+          <input type="file" id="backFile" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif" aria-label="背景の画像" hidden>
+        </div>
+      </details>
     </header>
 
     <fieldset id="timing" disabled>
@@ -63,7 +78,8 @@
       </div>
       <div class="stars" id="stars" role="group" aria-label="難易度"></div>
       <label class="slide" id="densityRow">ノーツの量<input id="density" type="range" min="0.6" max="1.5" step="0.05" value="1"><output id="densityOut">標準</output></label>
-      <button type="button" class="go" id="make">譜面を作る</button>
+      <label class="check" id="carefulRow"><input type="checkbox" id="careful"><span>★が狙いに近くなるまで作り直す（最大で3倍の時間）</span></label>
+      <div class="actions"><button type="button" class="go" id="make">譜面を作る</button><button type="button" id="remake" hidden>全部入れ替える</button></div>
     </fieldset>
     <p class="error" id="error" role="alert" hidden></p>
   </aside>
@@ -76,6 +92,7 @@
       <label class="slide small">曲の音量<input id="vol" type="range" min="0" max="1" step="0.05" value="0.6"></label>
       <span class="info" id="info"></span>
       <button type="button" id="redo" hidden>選んだ範囲を作り直す</button>
+      <button type="button" id="video" hidden>オートの動画を保存</button>
       <button type="button" class="get" id="get" hidden>.osz を保存</button>
     </div>
     <div class="lanes"><div class="names" id="names"></div><canvas id="strip" tabindex="0" aria-label="曲全体の帯。クリックで移動、ドラッグで範囲を選択"></canvas></div>

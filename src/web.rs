@@ -1,7 +1,7 @@
 //! ブラウザの画面。自分のPCの中だけで動く (127.0.0.1)。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,7 +13,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path as Url, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -21,25 +21,36 @@ use serde_json::{Value, json};
 
 use crate::ai::{self, Device};
 use crate::check;
-use crate::generate::{Engine, Hints, Made, Options};
+use crate::generate::{Engine, Hints, Options};
 use crate::osufile::{Kind, curve_path, safe_name};
 use crate::paths;
 use crate::project::{Maker, Project};
+use crate::roman::romanize;
+use crate::store::{self, Entry};
 use crate::style::{self, Style};
+use crate::video;
 
 const MAX_UPLOAD: usize = 300 << 20;
 /// 手本づくりで一度に読む譜面の上限
 pub const MAX_LEARN: usize = 600;
-/// 開いたままにしておく曲の数
+/// 1曲に入れられる譜面の数
+const MAX_MAPS: usize = 15;
+/// 開いたままにしておく曲の数。閉じても、手元に残したものから開き直せる
 const KEEP: usize = 6;
 /// これだけ使われなければ、AIモデルを片付けて GPU を空ける
 const IDLE: Duration = Duration::from_secs(120);
 
 struct Session {
     id: String,
+    /// 両方に鍵をかけるときは maps が先
     project: RwLock<Project>,
-    /// 作った譜面と、そのときの設定
-    maps: Mutex<Vec<(Made, Options)>>,
+    maps: Mutex<Vec<Entry>>,
+}
+
+impl Session {
+    fn save(&self, maps: &[Entry]) -> Result<()> {
+        store::save(&self.id, &self.project.read().unwrap(), maps)
+    }
 }
 
 struct Progress {
@@ -51,10 +62,19 @@ type Work = Box<dyn FnOnce(&mut Maker, &dyn Fn(&str)) -> Result<Value> + Send>;
 
 struct App {
     sessions: Mutex<VecDeque<Arc<Session>>>,
+    /// 手元に残した曲を、二重に開かないための鍵
+    opening: tokio::sync::Mutex<()>,
     jobs: Arc<Mutex<HashMap<String, Progress>>>,
     queue: Sender<(String, Work)>,
     stop: Arc<AtomicBool>,
     device: Device,
+    /// 最後に書き出した動画の (番号, ファイル名)
+    video: Mutex<Option<(String, String)>>,
+}
+
+/// 書き出した動画の置き場所。次の動画で上書きする。
+fn video_file() -> PathBuf {
+    paths::home().join("video.mp4")
 }
 
 type Shared = State<Arc<App>>;
@@ -113,7 +133,15 @@ impl App {
                 }
             }
         });
-        Arc::new(Self { sessions: Mutex::default(), jobs, queue, stop, device })
+        Arc::new(Self {
+            sessions: Mutex::default(),
+            opening: Default::default(),
+            jobs,
+            queue,
+            stop,
+            device,
+            video: Mutex::default(),
+        })
     }
 
     fn start(&self, work: impl FnOnce(&mut Maker, &dyn Fn(&str)) -> Result<Value> + Send + 'static) -> Reply {
@@ -124,12 +152,47 @@ impl App {
         Ok(Json(json!({ "job": id })))
     }
 
-    fn session(&self, id: &str) -> Result<Arc<Session>, Fail> {
-        let all = self.sessions.lock().unwrap();
-        all.iter().find(|s| s.id == id).cloned().ok_or_else(|| {
-            Fail(StatusCode::NOT_FOUND, "曲が見つかりません。もう一度読み込んでください".into())
-        })
+    fn opened(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned()
     }
+
+    /// 開いた曲に加える。すでに開いていれば、そちらを使う。
+    fn add(&self, id: &str, (project, maps): (Project, Vec<Entry>)) -> Arc<Session> {
+        let mut all = self.sessions.lock().unwrap();
+        if let Some(s) = all.iter().find(|s| s.id == id) {
+            return s.clone();
+        }
+        let s = Arc::new(Session { id: id.into(), project: RwLock::new(project), maps: Mutex::new(maps) });
+        all.push_back(s.clone());
+        // 作業中の曲は閉じない
+        if all.len() > KEEP
+            && let Some(i) = all.iter().position(|s| Arc::strong_count(s) == 1)
+        {
+            all.remove(i);
+        }
+        s
+    }
+
+    /// 曲を取り出す。閉じていれば（mapforge を起動し直した後など）、残したものから開く。
+    async fn session(self: &Arc<Self>, id: &str) -> Result<Arc<Session>, Fail> {
+        if let Some(s) = self.opened(id) {
+            return Ok(s);
+        }
+        let _one = self.opening.lock().await;
+        if let Some(s) = self.opened(id) {
+            return Ok(s);
+        }
+        if !store::has(id) {
+            return Err(Fail(StatusCode::NOT_FOUND, "曲が見つかりません。もう一度読み込んでください".into()));
+        }
+        let (me, id) = (self.clone(), id.to_string());
+        Ok(aside(move || Ok(me.add(&id, store::load(&id)?))).await?)
+    }
+}
+
+/// 時間のかかる処理を、画面の応答を止めない所で行う。
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.context("予期しないエラーが起きました")?
 }
 
 /// 他のサイトから、この画面の API を叩かれないようにする。
@@ -162,12 +225,19 @@ fn app(device: Device) -> Router {
         .route("/api/stop", post(stop))
         .route("/api/ai", post(ai_setup))
         .route("/api/job/{id}", get(job))
+        .route("/api/songs", get(songs))
         .route("/api/song", post(upload))
+        .route("/api/song/{id}", get(reopen).delete(forget))
         .route("/api/song/{id}/audio", get(audio))
         .route("/api/song/{id}/tempo", post(tempo))
+        .route("/api/song/{id}/names", post(rename))
+        .route("/api/song/{id}/background", get(background).post(set_background).delete(no_background))
         .route("/api/song/{id}/make", post(make))
+        .route("/api/song/{id}/map/{map}", delete(drop_map))
         .route("/api/song/{id}/redo", post(redo))
         .route("/api/song/{id}/osz", post(osz))
+        .route("/api/song/{id}/video/{map}", post(make_video))
+        .route("/api/video/{token}", get(get_video))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -186,6 +256,7 @@ async fn status(State(app): Shared) -> Json<Value> {
         "ai": ai::setup::ready(),
         "gpu": gpu.map(|g| &g.name),
         "styles": style_names(),
+        "video": video::ready(),
         "songs": !paths::osu_songs().is_empty(),
     }))
 }
@@ -252,29 +323,43 @@ async fn upload(State(app): Shared, head: HeaderMap, body: Bytes) -> Reply {
     let name = head.get("x-filename").and_then(|v| v.to_str().ok()).map_or("song".into(), unquote);
     let me = app.clone();
     app.start(move |_, tell| {
+        let id = store::id_of(&body);
+        if store::has(&id) {
+            tell("前に作ったものを開いています");
+            let s = match me.opened(&id) {
+                Some(s) => s,
+                None => me.add(&id, store::load(&id)?),
+            };
+            return view(&s);
+        }
         tell("曲を聴いて、BPMと拍を調べています");
-        let dir = Temp::new()?;
-        let ext: String = Path::new(&name)
-            .extension()
-            .map(|e| e.to_string_lossy().chars().take(8).collect())
-            .unwrap_or_default();
-        let src = dir.0.join("source").with_extension(safe_name(&ext));
-        std::fs::write(&src, &body)?;
+        let p = store::create(&id, &name, &body)?;
         drop(body);
-        let mut project = Project::open(&src, Hints::default())?;
-        if project.song.title == "source" {
-            project.song.title =
-                Path::new(&name).file_stem().map_or("Untitled".into(), |s| s.to_string_lossy().into_owned());
-        }
-        let s = Session { id: new_id(), project: RwLock::new(project), maps: Mutex::default() };
-        let view = song_json(&s);
-        let mut all = me.sessions.lock().unwrap();
-        all.push_back(Arc::new(s));
-        if all.len() > KEEP {
-            all.pop_front();
-        }
-        Ok(view)
+        store::tidy();
+        view(&me.add(&id, (p, vec![])))
     })
+}
+
+async fn songs() -> Reply {
+    Ok(Json(aside(|| Ok(store::list().into())).await?))
+}
+
+async fn reopen(State(app): Shared, Url(id): Url<String>) -> Reply {
+    let s = app.session(&id).await?;
+    Ok(Json(aside(move || view(&s)).await?))
+}
+
+/// 曲と譜面を、手元から消す。
+async fn forget(State(app): Shared, Url(id): Url<String>) -> Reply {
+    let mut all = app.sessions.lock().unwrap();
+    if let Some(i) = all.iter().position(|s| s.id == id) {
+        if Arc::strong_count(&all[i]) > 1 {
+            return Err(anyhow!("この曲は作業中です。終わってから消してください").into());
+        }
+        all.remove(i);
+    }
+    store::remove(&id)?;
+    Ok(Json(json!({})))
 }
 
 fn round(x: f64, digits: i32) -> f64 {
@@ -282,8 +367,19 @@ fn round(x: f64, digits: i32) -> f64 {
     (x * k).round() / k
 }
 
+/// 画面に見せる、曲と譜面の全部。
+fn view(s: &Session) -> Result<Value> {
+    let song = song_json(s);
+    let maps = s.maps.lock().unwrap();
+    let maps = maps.iter().map(map_json).collect::<Result<Vec<_>>>()?;
+    Ok(json!({ "song": song, "maps": maps }))
+}
+
 fn song_json(s: &Session) -> Value {
+    let maps = s.maps.lock().unwrap();
     let p = s.project.read().unwrap();
+    // 拍を変える前に作った譜面
+    let stale = maps.iter().any(|m| !p.fits(&m.made.beatmap));
     let song = &p.song;
     let (loud, n) = (&song.features.loud, 1200);
     let wave: Vec<f32> = (0..n)
@@ -295,7 +391,9 @@ fn song_json(s: &Session) -> Value {
         .collect();
     let top = wave.iter().fold(1e-9f32, |m, v| m.max(*v));
     json!({
-        "id": s.id, "title": song.title, "artist": song.artist, "duration": song.features.duration * 1000.0,
+        "id": s.id, "title": song.title, "artist": song.artist,
+        "title_ascii": song.title_ascii, "artist_ascii": song.artist_ascii,
+        "background": p.background.is_some(), "stale": stale, "duration": song.features.duration * 1000.0,
         "bpm": round(song.tempo.bpm(), 3), "offset": (song.tempo.segments[0].time * 1000.0).round(), "div": song.div,
         "segments": song.tempo.segments.iter().map(|g| [g.time * 1000.0, g.beat_length * 1000.0]).collect::<Vec<_>>(),
         "steady": song.tempo.steady,
@@ -304,7 +402,8 @@ fn song_json(s: &Session) -> Value {
     })
 }
 
-fn map_json(m: &Made) -> Result<Value> {
+fn map_json(e: &Entry) -> Result<Value> {
+    let m = &e.made;
     let b = &m.beatmap;
     let object = |o: &crate::osufile::HitObject| {
         let mut d =
@@ -321,6 +420,7 @@ fn map_json(m: &Made) -> Result<Value> {
         d
     };
     Ok(json!({
+        "id": e.id, "how": match e.opt.engine { Engine::Rule => "ルール", Engine::Style => "手本", Engine::Ai => "AI" },
         "name": b.version, "stars": round(m.stars, 2), "target": m.target, "pp": check::max_pp(b)?.round(),
         "ar": b.ar, "od": b.od, "cs": b.cs, "issues": m.issues, "borrowed": round(m.borrowed, 2),
         "objects": b.objects.iter().map(object).collect::<Vec<_>>(),
@@ -328,7 +428,7 @@ fn map_json(m: &Made) -> Result<Value> {
 }
 
 async fn audio(State(app): Shared, Url(id): Url<String>) -> Result<Response, Fail> {
-    let s = app.session(&id)?;
+    let s = app.session(&id).await?;
     let p = s.project.read().unwrap();
     let kind = if p.audio.0.ends_with(".mp3") { "audio/mpeg" } else { "audio/ogg" };
     Ok(([(header::CONTENT_TYPE, kind)], p.audio.1.clone()).into_response())
@@ -347,7 +447,7 @@ struct TempoForm {
 }
 
 async fn tempo(State(app): Shared, Url(id): Url<String>, Json(q): Json<TempoForm>) -> Reply {
-    let s = app.session(&id)?;
+    let s = app.session(&id).await?;
     let hints = Hints {
         bpm: q.bpm.map(|x| within(x, 30.0, 400.0, "BPM")).transpose()?,
         offset_ms: q.offset.map(|x| within(x, -5000.0, 1e7, "1拍目")).transpose()?,
@@ -356,10 +456,15 @@ async fn tempo(State(app): Shared, Url(id): Url<String>, Json(q): Json<TempoForm
     // 解析は1秒近くかかることがあるので、画面の応答を止めない所で行う
     let work = move || -> Result<Value> {
         let song = s.project.read().unwrap().song.clone().with_tempo(hints);
-        s.project.write().unwrap().song = song;
+        {
+            let mut p = s.project.write().unwrap();
+            (p.song.tempo, p.song.div) = (song.tempo, song.div);
+            (p.song.start, p.song.end, p.song.kiai) = (song.start, song.end, song.kiai);
+        }
+        s.save(&s.maps.lock().unwrap())?;
         Ok(song_json(&s))
     };
-    Ok(Json(tokio::task::spawn_blocking(work).await.context("拍を直せませんでした")??))
+    Ok(Json(aside(work).await?))
 }
 
 #[derive(Deserialize)]
@@ -369,110 +474,244 @@ struct MakeForm {
     #[serde(default)]
     style: String,
     density: Option<f64>,
-    #[serde(flatten)]
-    names: Names,
+    #[serde(default)]
+    careful: bool,
+    /// いまある譜面を、新しいものと入れ替える
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
 struct Names {
-    title: Option<String>,
-    artist: Option<String>,
+    title: String,
+    artist: String,
+    title_ascii: String,
+    artist_ascii: String,
 }
 
-impl Names {
-    /// 画面で書き換えた曲名などを反映する。空なら元のまま。
-    fn apply(self, p: &mut Project) {
-        for (to, from) in [(&mut p.song.title, self.title), (&mut p.song.artist, self.artist)] {
-            let v: String = from.unwrap_or_default().trim().chars().take(200).collect();
-            if !v.is_empty() {
-                *to = v;
-            }
-        }
+/// 画面で書き換えた名前を反映する。英字の欄は、手で直していなければ名前に合わせて付け直す。
+fn set_name(name: &mut String, latin: &mut String, new: &str, new_latin: &str) {
+    let clean = |s: &str| -> String {
+        s.chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().into()
+    };
+    let by_hand = new_latin != *latin || *latin != romanize(name);
+    let (new, typed) = (clean(new), clean(new_latin));
+    if !new.is_empty() {
+        *name = new;
     }
+    // 英字以外を入れられたときは、読めるところをローマ字にする
+    *latin = match typed.is_ascii() {
+        true if by_hand && !typed.is_empty() => typed,
+        false => romanize(&typed),
+        _ => romanize(name),
+    };
+}
+
+async fn rename(State(app): Shared, Url(id): Url<String>, Json(q): Json<Names>) -> Reply {
+    let s = app.session(&id).await?;
+    let work = move || {
+        let maps = s.maps.lock().unwrap();
+        let n = {
+            let song = &mut s.project.write().unwrap().song;
+            set_name(&mut song.title, &mut song.title_ascii, &q.title, &q.title_ascii);
+            set_name(&mut song.artist, &mut song.artist_ascii, &q.artist, &q.artist_ascii);
+            json!({ "title": song.title, "artist": song.artist,
+                "title_ascii": song.title_ascii, "artist_ascii": song.artist_ascii })
+        };
+        s.save(&maps)?;
+        Ok(n)
+    };
+    Ok(Json(aside(work).await?))
+}
+
+async fn background(State(app): Shared, Url(id): Url<String>) -> Result<Response, Fail> {
+    let s = app.session(&id).await?;
+    let b = s.project.read().unwrap().background.clone().context("背景画像はありません")?;
+    let kind = if b.0.ends_with(".png") { "image/png" } else { "image/jpeg" };
+    Ok(([(header::CONTENT_TYPE, kind)], b.1.clone()).into_response())
+}
+
+async fn change_background(app: Arc<App>, id: String, image: Option<Bytes>) -> Reply {
+    let s = app.session(&id).await?;
+    let work = move || {
+        let new = image.map(|b| crate::background::prepare(&b)).transpose()?.map(Arc::new);
+        let maps = s.maps.lock().unwrap();
+        s.project.write().unwrap().background = new;
+        store::set_background(&s.id, &s.project.read().unwrap())?;
+        s.save(&maps)?;
+        Ok(json!({}))
+    };
+    Ok(Json(aside(work).await?))
+}
+
+async fn set_background(State(app): Shared, Url(id): Url<String>, body: Bytes) -> Reply {
+    change_background(app, id, Some(body)).await
+}
+
+async fn no_background(State(app): Shared, Url(id): Url<String>) -> Reply {
+    change_background(app, id, None).await
 }
 
 async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>) -> Reply {
-    let s = app.session(&id)?;
+    let s = app.session(&id).await?;
     let engine = match q.engine.as_str() {
         "rule" => Engine::Rule,
         "ai" => Engine::Ai,
         _ => Engine::Style,
     };
     let mut stars = q.stars;
-    stars.truncate(8);
     stars.iter().try_for_each(|x| within(*x, 1.0, 9.0, "★").map(|_| ()))?;
     if stars.is_empty() {
         return Err(anyhow!("難易度を1つ以上選んでください").into());
     }
+    let room = MAX_MAPS - if q.replace { 0 } else { s.maps.lock().unwrap().len().min(MAX_MAPS) };
+    if stars.len() > room {
+        return Err(anyhow!("1曲に入れられる譜面は{MAX_MAPS}個までです。いらないものを消してください").into());
+    }
     stars.sort_by(f64::total_cmp);
     let density = within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?;
-    q.names.apply(&mut s.project.write().unwrap());
     app.start(move |maker, tell| {
-        let style = if engine == Engine::Style { load_style(&q.style)? } else { None };
-        let opt = Options { engine, style, seed: fastrand::u64(..1 << 40), density, ..Default::default() };
+        let name = if engine == Engine::Style { q.style } else { String::new() };
+        let style = if engine == Engine::Style { load_style(&name)? } else { None };
+        let seed = fastrand::u64(..1 << 40);
+        let opt = Options { engine, style, seed, density, careful: q.careful, ..Default::default() };
         // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
         let p = s.project.read().unwrap().clone();
-        let mut out = vec![];
+        let (mut added, mut trouble) = (vec![], None);
         for (i, x) in stars.iter().enumerate() {
             let head = format!("★{x} を作っています（{}/{}）", i + 1, stars.len());
             tell(&head);
-            match maker.make(&p, *x, &opt, &|t| tell(&format!("{head} {t}"))) {
-                Ok(m) => out.push((m, opt.clone())),
-                // 途中でやめたときは、できた分だけ残す
-                Err(_) if maker.stop.load(Relaxed) && !out.is_empty() => break,
+            let made = match maker.make(&p, *x, &opt, &|t| tell(&format!("{head} {t}"))) {
+                Ok(m) => m,
+                // 途中で終わったときは、できた分を残す
+                Err(_) if maker.stop.load(Relaxed) && !added.is_empty() => break,
+                Err(e) if !added.is_empty() => {
+                    trouble = Some(format!("★{x} は作れませんでした: {e:#}"));
+                    break;
+                }
                 Err(e) => return Err(e),
+            };
+            let mut maps = s.maps.lock().unwrap();
+            if added.is_empty() {
+                // 拍が違う譜面は1つのセットに混ぜられない
+                maps.retain(|m| !q.replace && p.fits(&m.made.beatmap));
             }
+            let mut id = fastrand::u32(..);
+            while maps.iter().any(|m| m.id == id) {
+                id = fastrand::u32(..);
+            }
+            added.push(id);
+            maps.push(Entry { id, made, opt: Options { style: None, ..opt.clone() }, style: name.clone() });
+            maps.sort_by(|a, b| a.made.stars.total_cmp(&b.made.stars));
+            // 何分もかけたものを失わないよう、1つできるたびに残す
+            trouble = s.save(&maps).err().map(|e| format!("{e:#}"));
         }
-        let view = out.iter().map(|m| map_json(&m.0)).collect::<Result<Vec<_>>>()?;
-        *s.maps.lock().unwrap() = out;
-        Ok(view.into())
+        let mut v = view(&s)?;
+        (v["added"], v["trouble"]) = (json!(added), json!(trouble));
+        Ok(v)
     })
+}
+
+async fn drop_map(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Reply {
+    let s = app.session(&id).await?;
+    let work = move || {
+        {
+            let mut maps = s.maps.lock().unwrap();
+            maps.retain(|m| m.id != map);
+            s.save(&maps)?;
+        }
+        view(&s)
+    };
+    Ok(Json(aside(work).await?))
 }
 
 #[derive(Deserialize)]
 struct RedoForm {
-    index: usize,
+    map: u32,
     start: f64,
     end: f64,
 }
 
 async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>) -> Reply {
-    let s = app.session(&id)?;
+    let s = app.session(&id).await?;
     if q.end - q.start < 500.0 {
         return Err(anyhow!("0.5秒以上の範囲を選んでください").into());
     }
     app.start(move |maker, tell| {
         tell("選んだ範囲を作り直しています");
-        let (old, mut opt) =
-            s.maps.lock().unwrap().get(q.index).cloned().context("先に譜面を作ってください")?;
-        opt.seed = fastrand::u64(..1 << 40);
-        let p = s.project.read().unwrap().clone();
-        let new = maker.redo(&p, &old, &opt, (q.start as i32, q.end as i32), tell)?;
-        let view = map_json(&new)?;
-        if let Some(m) = s.maps.lock().unwrap().get_mut(q.index) {
-            m.0 = new;
+        let find =
+            |maps: &[Entry]| maps.iter().position(|m| m.id == q.map).context("その譜面はもうありません");
+        let mut e = {
+            let maps = s.maps.lock().unwrap();
+            maps[find(&maps)?].clone()
+        };
+        let mut opt = Options { seed: fastrand::u64(..1 << 40), ..e.opt.clone() };
+        if opt.engine == Engine::Style {
+            opt.style = load_style(&e.style)?;
         }
+        let p = s.project.read().unwrap().clone();
+        e.made = maker.redo(&p, &e.made, &opt, (q.start as i32, q.end as i32), tell)?;
+        let view = map_json(&e)?;
+        let mut maps = s.maps.lock().unwrap();
+        let i = find(&maps)?;
+        maps[i] = e;
+        s.save(&maps)?;
         Ok(view)
     })
 }
 
-async fn osz(State(app): Shared, Url(id): Url<String>, Json(names): Json<Names>) -> Result<Response, Fail> {
-    let s = app.session(&id)?;
-    let maps = s.maps.lock().unwrap();
-    if maps.is_empty() {
-        return Err(anyhow!("先に譜面を作ってください").into());
-    }
-    names.apply(&mut s.project.write().unwrap());
-    let (name, bytes) = s.project.read().unwrap().package(maps.iter().map(|m| &m.0))?;
+async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Reply {
+    let s = app.session(&id).await?;
+    let me = app.clone();
+    app.start(move |maker, tell| {
+        let (name, version, osz) = {
+            let maps = s.maps.lock().unwrap();
+            let m = maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?;
+            let (name, osz) = s.project.read().unwrap().package([&m.made])?;
+            (name, m.made.beatmap.version.clone(), osz)
+        };
+        if !video::ready() {
+            video::setup(&maker.stop, tell)?;
+        }
+        maker.rest(); // 動画づくりに GPU のメモリを空ける
+        *me.video.lock().unwrap() = None;
+        video::render(&osz, &version, &video_file(), &maker.stop, tell)?;
+        let token = new_id();
+        let name = name.trim_end_matches(".osz");
+        *me.video.lock().unwrap() = Some((token.clone(), format!("{name} [{}].mp4", safe_name(&version))));
+        Ok(json!({ "video": token }))
+    })
+}
+
+async fn get_video(State(app): Shared, Url(token): Url<String>) -> Result<Response, Fail> {
+    let found = app.video.lock().unwrap().clone().filter(|v| v.0 == token);
+    let (_, name) = found.context("動画がもうありません。もう一度書き出してください")?;
+    let body = aside(|| Ok(std::fs::read(video_file())?)).await?;
+    Ok(download(&name, "video/mp4", body))
+}
+
+async fn osz(State(app): Shared, Url(id): Url<String>) -> Result<Response, Fail> {
+    let s = app.session(&id).await?;
+    let work = move || {
+        let maps = s.maps.lock().unwrap();
+        ensure!(!maps.is_empty(), "先に譜面を作ってください");
+        s.project.read().unwrap().package(maps.iter().map(|m| &m.made))
+    };
+    let (name, bytes) = aside(work).await?;
+    Ok(download(&name, "application/octet-stream", bytes))
+}
+
+/// name という名前で保存させる。
+fn download(name: &str, kind: &str, bytes: Vec<u8>) -> Response {
     let quoted: String = name
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect();
     let head = [
-        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"map.osz\"; filename*=UTF-8''{quoted}")),
+        (header::CONTENT_TYPE, kind.to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{quoted}")),
     ];
-    Ok((head, bytes).into_response())
+    (head, bytes).into_response()
 }
 
 fn style_names() -> Vec<String> {
@@ -568,6 +807,7 @@ pub fn serve(port: u16, open: bool, device: Device) -> Result<()> {
                 return Err(e).with_context(|| format!("{url} を開けません（--port で番号を変えられます）"));
             }
         };
+        let _ = std::fs::remove_file(video_file());
         println!("{url} で開いています。この黒い画面を閉じると終了します");
         show(&url);
         axum::serve(listener, app(device)).await?;
@@ -596,5 +836,19 @@ mod tests {
     fn names_survive_the_header() {
         assert_eq!(unquote("%E6%9B%B2%20a%2.mp3"), "曲 a%2.mp3");
         assert_eq!(unquote("100%"), "100%");
+    }
+
+    #[test]
+    fn latin_names_follow_until_edited_by_hand() {
+        let (mut name, mut latin) = ("ねこ".to_string(), romanize("ねこ"));
+        let auto = latin.clone();
+        set_name(&mut name, &mut latin, "いぬ", &auto);
+        assert_eq!((&*name, &*latin), ("いぬ", &*romanize("いぬ")));
+        set_name(&mut name, &mut latin, "いぬ", "My Dog");
+        set_name(&mut name, &mut latin, "ねこ", "My Dog");
+        assert_eq!((&*name, &*latin), ("ねこ", "My Dog"));
+        // 空にすると自動に戻る。名前は空にできない
+        set_name(&mut name, &mut latin, " ", "");
+        assert_eq!((&*name, &*latin), ("ねこ", &*romanize("ねこ")));
     }
 }
