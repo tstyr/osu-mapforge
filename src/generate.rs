@@ -514,6 +514,7 @@ pub fn splice(song: &Song, old: &Made, new: &Made, start_ms: i32, end_ms: i32) -
     }
     bm.timing = splice_timing(&old.beatmap.timing, &new.beatmap.timing, start_ms as f64, end_ms as f64);
     if bm.game() == Mode::Catch {
+        catch::settle(&mut bm, old.stars, start_ms, end_ms)?;
         catch::join(&mut bm, old.stars, start_ms, end_ms);
     }
     set_breaks(&mut bm);

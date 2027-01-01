@@ -246,6 +246,11 @@ const AROUND: f64 = 1500.0;
 /// ★が狙いより高いとき、横の動きを狭めて近づける。時刻もスライダーの長さもそのまま。
 /// 狭めた譜面とその★を返す。狭める必要がないか、近づかないなら None。
 pub fn ease(bm: &Beatmap, stars: f64) -> Result<Option<(Beatmap, f64)>> {
+    ease_some(bm, stars, &|_| true)
+}
+
+/// some に当たるノーツだけを狭める `ease`
+fn ease_some(bm: &Beatmap, stars: f64, some: &dyn Fn(&HitObject) -> bool) -> Result<Option<(Beatmap, f64)>> {
     let before = check::stars(bm)?;
     if before <= stars {
         return Ok(None);
@@ -255,7 +260,8 @@ pub fn ease(bm: &Beatmap, stars: f64) -> Result<Option<(Beatmap, f64)>> {
     let (mut low, mut high) = (MOST_EASED, 1.0);
     for _ in 0..8 {
         let share = (low + high) / 2.0;
-        let objects = bm.objects.iter().zip(&mid).map(|(o, c)| squeeze(o, *c, share)).collect();
+        let narrow = |(o, c): (&HitObject, &f64)| if some(o) { squeeze(o, *c, share) } else { o.clone() };
+        let objects = bm.objects.iter().zip(&mid).map(narrow).collect();
         let now = Beatmap { objects, ..bm.clone() };
         let got = check::stars(&now)?;
         if got > stars {
@@ -323,6 +329,15 @@ fn squeeze(o: &HitObject, c: f64, share: f64) -> HitObject {
         new.curve = 'L';
     }
     new
+}
+
+/// start..end (ms) だけ差し替えた譜面が前の★を超えたら、差し替えた所の横の動きを狭めて戻す。
+/// 曲全体を作るときは狭めて★を合わせているので、差し替えた所だけ難しいままになるのを防ぐ。
+pub fn settle(bm: &mut Beatmap, stars: f64, start: i32, end: i32) -> Result<()> {
+    if let Some((eased, _)) = ease_some(bm, stars, &|o| o.time >= start && o.end() <= end)? {
+        *bm = eased;
+    }
+    Ok(())
 }
 
 /// start..end (ms) だけ差し替えた譜面の境目を直す。つないだせいで、やさしい譜面に急な動きや
@@ -867,6 +882,25 @@ mod tests {
         }
         // 狙いより低いものには触らない
         assert!(ease(&old, was + 0.1).unwrap().is_none());
+    }
+
+    #[test]
+    fn settles_only_the_new_part() {
+        let old = by_ai();
+        let was = check::stars(&old).unwrap();
+        let (start, end) = (old.objects[0].time, old.objects[old.objects.len() * 2 / 3].time);
+        let mut new = old.clone();
+        settle(&mut new, was - 0.2, start, end).unwrap();
+        let got = check::stars(&new).unwrap();
+        assert!((got - was + 0.2).abs() < 0.1, "{was} {got}");
+        assert_eq!(new.objects.len(), old.objects.len());
+        let same = |(a, b): (&HitObject, &HitObject)| (a.x, a.y, &a.points) == (b.x, b.y, &b.points);
+        let pairs = || new.objects.iter().zip(&old.objects);
+        assert!(pairs().filter(|p| p.1.time < start || p.1.end() > end).all(same));
+        assert!(!pairs().all(same));
+        let mut kept = old.clone();
+        settle(&mut kept, was + 0.1, start, end).unwrap();
+        assert!(kept.objects.iter().zip(&old.objects).all(same));
     }
 
     #[test]
