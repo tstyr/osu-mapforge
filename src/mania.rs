@@ -3,6 +3,7 @@
 
 use anyhow::{Result, bail};
 
+use crate::analysis::{FPS, Features};
 use crate::check;
 use crate::generate::{
     Made, Options, Song, active_ticks, level_name, set_breaks, timing_shell, trim_sliders,
@@ -109,6 +110,80 @@ pub fn make_map(song: &Song, keys: u8, stars: f64, opt: &Options, log: &dyn Fn(&
         best.issues.push(format!("この曲では、★{:.1} より難しくできませんでした", best.stars));
     }
     Ok(best)
+}
+
+/// 間引くのは、多くてもノーツのこの割合まで
+const MOST_EASED: f64 = 0.25;
+
+/// ★が狙いより高いとき、同時押しを弱い音から減らして近づける。どの時刻にも1つは残すので、リズムは変わらない。
+/// 減らした譜面とその★を返す。減らす必要がないか、減らせないなら None。
+pub fn ease(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f64)>> {
+    let Some(keys) = bm.keys() else { return Ok(None) };
+    if check::stars(bm)? <= stars {
+        return Ok(None);
+    }
+    let sound = f.mix();
+    let power = |ms: i32| {
+        let at = (ms as f64 / 1000.0 * FPS).round() as usize;
+        sound[at.saturating_sub(1).min(sound.len())..(at + 2).min(sound.len())]
+            .iter()
+            .fold(0f32, |m, v| m.max(*v))
+    };
+    let o = &bm.objects;
+    // 同じ鍵を前に押してからの間。短いものほど、除くと押しやすくなる
+    let mut last = vec![i32::MIN / 2; keys as usize];
+    let gaps: Vec<i32> = o
+        .iter()
+        .map(|o| o.time - std::mem::replace(&mut last[o.column(keys) as usize], o.end().max(o.time)))
+        .collect();
+    let mut weak = vec![];
+    let mut i = 0;
+    while i < o.len() {
+        let n = o[i..].iter().take_while(|x| x.time == o[i].time).count();
+        let mut taps: Vec<usize> = (i..i + n).filter(|k| o[*k].kind == Kind::Circle).collect();
+        taps.sort_by_key(|k| (gaps[*k], *k));
+        let p = power(o[i].time) as f64;
+        // 多く重なっているものほど先に減らす
+        weak.extend(taps.iter().take(n - 1).enumerate().map(|(k, j)| (p / (n - k) as f64, *j, i)));
+        i += n;
+    }
+    weak.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let without = |count: usize| -> Result<(Beatmap, f64)> {
+        let mut objects = o.clone();
+        let mut gone = vec![false; o.len()];
+        weak[..count].iter().for_each(|w| gone[w.1] = true);
+        for w in &weak[..count] {
+            // 除いたノーツの音は、一緒に押すノーツに移す
+            let to = (w.2..).find(|k| !gone[*k]).unwrap();
+            objects[to].hitsound |= o[w.1].hitsound;
+            objects[to].new_combo |= o[w.1].new_combo;
+        }
+        let mut gone = gone.iter();
+        objects.retain(|_| !gone.next().unwrap());
+        let bm = Beatmap { objects, ..bm.clone() };
+        let got = check::stars(&bm)?;
+        Ok((bm, got))
+    };
+    let (mut few, mut many) = (0, weak.len().min((o.len() as f64 * MOST_EASED) as usize));
+    if many == 0 {
+        return Ok(None);
+    }
+    let mut best = without(many)?;
+    if best.1 < stars {
+        while many - few > 1 {
+            let mid = (few + many) / 2;
+            let now = without(mid)?;
+            if now.1 > stars {
+                few = mid
+            } else {
+                many = mid
+            }
+            if (now.1 - stars).abs() < (best.1 - stars).abs() {
+                best = now;
+            }
+        }
+    }
+    Ok(Some(best))
 }
 
 /// 割合が `share` になるまで、次に同じ鍵を押すまで間がある音を長押しにする。ほかの鍵は叩き続けてよい。
@@ -331,6 +406,31 @@ mod tests {
                 assert_eq!(make_map(&s, keys, stars, &opt, &|_| {}).unwrap().beatmap.dumps(), b.dumps());
             }
         }
+    }
+
+    #[test]
+    fn eases_by_thinning_chords() {
+        let s = Song::from_features(extract(&click_song(150.0, 0.2, 60.0)), Hints::default()).unwrap();
+        let opt = Options { engine: Engine::Rule, keys: Some(7), ..Default::default() };
+        let m = make_map(&s, 7, 4.5, &opt, &|_| {}).unwrap();
+        let (b, got) = ease(&m.beatmap, 4.1, &s.features).unwrap().unwrap();
+        assert!((got - 4.1).abs() < 0.1, "{got}");
+        assert_eq!(check::stars(&b).unwrap(), got);
+        let times = |b: &Beatmap| {
+            let mut v: Vec<_> = b.objects.iter().map(|o| o.time).collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(times(&b), times(&m.beatmap), "リズムは変わらない");
+        let old = &m.beatmap.objects;
+        assert!(b.objects.len() < old.len());
+        assert!(
+            b.objects.iter().all(|o| old.iter().any(|x| (x.time, x.x, x.end()) == (o.time, o.x, o.end())))
+        );
+        // 狙いより低いものには触らない。遠すぎる狙いでも、減らしすぎない
+        assert!(ease(&m.beatmap, 5.0, &s.features).unwrap().is_none());
+        let (b, _) = ease(&m.beatmap, 1.0, &s.features).unwrap().unwrap();
+        assert!(b.objects.len() as f64 >= old.len() as f64 * (1.0 - MOST_EASED));
     }
 
     #[test]

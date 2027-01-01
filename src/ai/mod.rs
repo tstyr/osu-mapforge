@@ -50,10 +50,13 @@ const CLOSE: f64 = 0.35;
 /// 「★を合わせる」(`Options::careful`) で、全体を作る回数の上限と、作り直しをやめる差
 const CAREFUL_TRIES: usize = 4;
 const CAREFUL_CLOSE: f64 = 0.3;
-/// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない
+/// 指示を1上げたときに上がる★（3曲の実測）。8 より上は指示しても★が上がらない。
+/// AIは指示を 0.5 刻みでしか区別しないので、端数は付けずに頼む
 const SLOPE: f64 = 0.93;
 const MIN_ASK: f64 = 1.0;
 const MAX_ASK: f64 = 8.0;
+/// osu!mania は同時押しを減らして★を下げられるので、その分だけ難しめに作らせる
+const LIFT: f64 = 0.25;
 
 /// 曲中では、無音がこれだけ (秒) 続いたらノーツを置かない。短い「止め」は曲の一部とみなす
 const REST: f64 = 1.0;
@@ -146,22 +149,25 @@ pub fn make_map_knowing(
         attempt(model, song, audio, stars, ask, &opt, range, &|p| log(&format!("{what}{on} {p}%")))
     };
     if let Job::Part { start, end, ask } = job {
-        return run(ask, opt.seed, Some((start, end)), "AIで作り直し中");
+        return Ok(run(ask, opt.seed, Some((start, end)), "AIで作り直し中")?.0);
     }
     // 短い曲は、試作の代わりに全体を作ってみる
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
-    let plan = Plan { stars, trial: trial.is_some(), careful: opt.careful };
+    let lift = if opt.keys.is_some() { LIFT } else { 0.0 };
+    let plan = Plan { stars, lift, trial: trial.is_some(), careful: opt.careful };
     plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
-            let made = run(t.ask, opt.seed, trial, "AIで難しさを合わせています")?;
-            let got = made.stars / TRIAL_SHARE;
-            Ok((made, got))
+            let (made, raw) = run(t.ask, opt.seed, trial, "AIで難しさを合わせています")?;
+            Ok((made, raw / TRIAL_SHARE, 0.0))
         }
         Some(k) => {
             let nth = if opt.careful || k > 0 { format!("（{}回目）", k + 1) } else { String::new() };
-            let made = run(t.ask, opt.seed.wrapping_add(k as u64), None, &format!("AIで生成中{nth}"))?;
+            let (made, raw) = run(t.ask, opt.seed.wrapping_add(k as u64), None, &format!("AIで生成中{nth}"))?;
             let got = made.stars;
-            Ok((made, got))
+            if got < raw {
+                log(&format!("★{raw:.2} だったので、同時押しを減らして ★{got:.2} にしました"));
+            }
+            Ok((made, raw, got))
         }
     })
 }
@@ -175,29 +181,32 @@ struct Try {
 /// 狙いの★に近いものを作る段取り。
 struct Plan {
     stars: f64,
+    /// AIには、狙いよりこれだけ高く作らせる
+    lift: f64,
     /// 先に一部を試作する
     trial: bool,
     careful: bool,
 }
 
 impl Plan {
-    /// run は頼んだとおりに作り、できたものと、曲全体にしたときの★を返す。
+    /// run は頼んだとおりに作り、できたものと、AIが作ったままの★、仕上げたあとの★を返す。
+    /// 試作では、どちらの★も曲全体にしたときのもの（仕上げはしない）。
     fn carry_out<T>(
         &self,
         known: &mut Known,
         stopped: &dyn Fn() -> bool,
         log: &dyn Fn(&str),
-        mut run: impl FnMut(Try) -> Result<(T, f64)>,
+        mut run: impl FnMut(Try) -> Result<(T, f64, f64)>,
     ) -> Result<T> {
-        let stars = self.stars;
-        let near = known.near(stars);
-        let mut ask = next_ask(&near, stars);
+        let (stars, aim) = (self.stars, self.stars + self.lift);
+        let near = known.near(aim);
+        let mut ask = next_ask(&near, aim);
         let mut tried = vec![];
         for _ in 0..if self.trial && near.is_empty() { TRIES } else { 0 } {
             let got = run(Try { ask, round: None })?.1;
             tried.push((ask, got));
-            let next = next_ask(&tried, stars);
-            let settled = (got - stars).abs() < CLOSE || (next - ask).abs() < 0.3;
+            let next = next_ask(&tried, aim);
+            let settled = (got - aim).abs() < CLOSE || (next - ask).abs() < 0.3;
             ask = next;
             if settled {
                 break;
@@ -213,7 +222,7 @@ impl Plan {
         let mut best: Option<(T, f64, usize)> = None;
         let mut again = false;
         for k in 0..rounds {
-            let (made, got) = match (run(Try { ask, round: Some(k) }), &best) {
+            let (made, raw, got) = match (run(Try { ask, round: Some(k) }), &best) {
                 (Ok(v), _) => v,
                 (Err(e), None) => return Err(e),
                 // できているものは捨てない
@@ -223,13 +232,13 @@ impl Plan {
                     break;
                 }
             };
-            known.add(ask, got);
-            tried.push((ask, got));
+            known.add(ask, raw);
+            tried.push((ask, raw));
             let miss = (got - stars).abs();
             if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
                 best = Some((made, got, k));
             }
-            let next = next_ask(&tried, stars);
+            let next = next_ask(&tried, aim);
             // 指示を変えられないのに大きく外れているなら、この曲では届かない
             let stuck = (next - ask).abs() < if self.careful { 0.05 } else { 0.3 };
             if k + 1 == rounds || miss < close || stuck && (!self.careful || miss > 1.0) {
@@ -250,7 +259,7 @@ impl Plan {
 /// 効き方の傾きは測定値に固定し、曲ごとのずれだけを平均から求める。
 fn next_ask(tried: &[(f64, f64)], stars: f64) -> f64 {
     let shift = tried.iter().map(|t| t.1 - SLOPE * t.0).sum::<f64>() / tried.len().max(1) as f64;
-    ((stars - shift) / SLOPE).clamp(MIN_ASK, MAX_ASK)
+    ((stars - shift) / SLOPE * 2.0).round().clamp(MIN_ASK * 2.0, MAX_ASK * 2.0) / 2.0
 }
 
 /// いちばん盛り上がる所（ms）
@@ -270,6 +279,7 @@ pub fn busiest(song: &Song) -> (i32, i32) {
     ((start * 1000.0) as i32, ((start + TRIAL) * 1000.0) as i32)
 }
 
+/// 1回作る。仕上げたものと、仕上げる前の★を返す。
 #[allow(clippy::too_many_arguments)]
 fn attempt(
     model: &mut Model,
@@ -280,7 +290,7 @@ fn attempt(
     opt: &Options,
     range: Option<(i32, i32)>,
     tell: &dyn Fn(usize),
-) -> Result<Made> {
+) -> Result<(Made, f64)> {
     let mut shell = timing_shell(song, stars, opt);
     shell.timing.retain(|p| p.uninherited);
     let order = tokens::Order {
@@ -340,8 +350,14 @@ fn attempt(
     if opt.keys.is_some() {
         crate::mania::even_scroll(&mut bm);
     }
+    let raw = check::stars(&bm)?;
+    let mut got = raw;
+    if range.is_none()
+        && let Some((eased, stars)) = crate::mania::ease(&bm, stars, &song.features)?
+    {
+        (bm, got) = (eased, stars);
+    }
     let mut issues = check::problems(&bm, song.features.duration * 1000.0);
-    let got = check::stars(&bm)?;
     // 狙いどおりとは限らないので、結果で名付ける
     bm.version = match bm.keys() {
         Some(k) => crate::mania::name(k, got),
@@ -350,7 +366,7 @@ fn attempt(
     if range.is_none() && (got - stars).abs() > 0.7 {
         issues.push(format!("★{stars} を狙いましたが、AIでは ★{got:.2} になりました"));
     }
-    Ok(Made { stars: got, target: stars, beatmap: bm, issues, borrowed: 0.0, ask })
+    Ok((Made { stars: got, target: stars, beatmap: bm, issues, borrowed: 0.0, ask }, raw))
 }
 
 /// 音のない所 (ms)。曲の前後と、曲中の長い無音。どこからを無音とするかはルール版と同じ。
@@ -504,8 +520,10 @@ mod tests {
     fn ask_learns_the_song() {
         assert!((next_ask(&[], 4.65) - 5.0).abs() < 1e-9);
         // 1つ分低く出る曲では、その分だけ高く頼む
-        assert!((next_ask(&[(5.0, 3.65)], 4.65) - (5.0 + 1.0 / SLOPE)).abs() < 1e-9);
+        assert!(next_ask(&[(5.0, 3.65)], 4.65) == 6.0);
         assert_eq!(next_ask(&[(8.0, 5.0)], 7.0), MAX_ASK);
+        // AIが区別できる 0.5 刻みで頼む
+        assert!((10..80).all(|i| (next_ask(&[], i as f64 / 10.0) * 2.0).fract() == 0.0));
     }
 
     /// 打点が 2〜12 秒と 16〜26 秒に鳴り、26〜36 秒は小さく鳴って、40 秒まで無音の曲
@@ -628,7 +646,7 @@ mod tests {
         let made = plan.carry_out(known, &|| stopped, &|l| logs.borrow_mut().push(l.to_string()), |t| {
             asked.push((t.ask, t.round));
             let got = results[asked.len() - 1].map_err(|e| anyhow::anyhow!(e))?;
-            Ok((got, got))
+            Ok((got, got, got))
         });
         (asked, made, logs.into_inner())
     }
@@ -636,7 +654,7 @@ mod tests {
     #[test]
     fn careful_tries_until_close() {
         let go = |careful, stopped, results: &[_]| {
-            let plan = Plan { stars: 4.0, trial: true, careful };
+            let plan = Plan { stars: 4.0, lift: 0.0, trial: true, careful };
             let (asked, made, logs) = carry_out(plan, &mut Known::default(), stopped, results);
             (asked, made.ok(), logs)
         };
@@ -665,7 +683,7 @@ mod tests {
     #[test]
     fn careful_gives_up_on_the_impossible() {
         // 指示の上限でも大きく足りない
-        let plan = || Plan { stars: 8.5, trial: false, careful: true };
+        let plan = || Plan { stars: 8.5, lift: 0.0, trial: false, careful: true };
         let (asked, made, _) = carry_out(plan(), &mut Known::default(), false, &[Ok(6.0), Ok(6.5)]);
         assert_eq!((asked, made.unwrap()), (vec![(MAX_ASK, Some(0))], 6.0));
         // 少しの差なら、運で届くことがあるので続ける
@@ -675,9 +693,23 @@ mod tests {
 
     #[test]
     fn short_songs_learn_from_the_whole() {
-        let plan = Plan { stars: 4.0, trial: false, careful: false };
+        let plan = Plan { stars: 4.0, lift: 0.0, trial: false, careful: false };
         let (asked, made, _) = carry_out(plan, &mut Known::default(), false, &[Ok(3.0), Ok(3.2), Ok(4.0)]);
         assert_eq!((asked.len(), made.unwrap()), (2, 3.2));
+    }
+
+    #[test]
+    fn aims_high_when_it_can_be_eased() {
+        let plan = Plan { stars: 4.0, lift: 0.5, trial: true, careful: true };
+        let (mut asked, mut known) = (vec![], Known::default());
+        let made = plan.carry_out(&mut known, &|| false, &|_| {}, |t| {
+            asked.push(t.ask);
+            // 仕上げで 0.6 下がる
+            Ok((t.round, 4.5, if t.round.is_some() { 3.9 } else { 0.0 }))
+        });
+        assert_eq!((asked, made.unwrap()), (vec![next_ask(&[], 4.5); 2], Some(0)));
+        // 覚えるのは、AIが作ったままの★
+        assert!(known.pairs.iter().all(|p| p.1 == 4.5));
     }
 
     #[test]
@@ -706,12 +738,12 @@ mod tests {
 
         // 覚えがあれば試作をせず、その分を見込んで頼む
         k.add(4.0, 3.0);
-        let plan = Plan { stars: 4.0, trial: true, careful: false };
+        let plan = Plan { stars: 4.0, lift: 0.0, trial: true, careful: false };
         let (asked, ..) = carry_out(plan, &mut k, false, &[Ok(4.0)]);
         assert_eq!(asked, [(next_ask(&[(4.0, 3.0)], 4.0), Some(0))]);
         assert_eq!(k.pairs.len(), 2);
         // 離れた★の結果しかなければ、試作から始める
-        let plan = Plan { stars: 6.0, trial: true, careful: false };
+        let plan = Plan { stars: 6.0, lift: 0.0, trial: true, careful: false };
         let (asked, ..) = carry_out(plan, &mut k, false, &[Ok(6.0), Ok(6.0)]);
         assert_eq!(asked[0], (next_ask(&[], 6.0), None));
     }
