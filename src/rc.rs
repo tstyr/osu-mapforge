@@ -367,6 +367,15 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             true,
         ));
     }
+    let tight_tails = flow::tight_tail_teleport_indices(bm).len();
+    if tight_tails > 0 {
+        out.push(finding(
+            "slider_tight_tail",
+            Severity::Warn,
+            format!("スライダー終点から 1/8 拍前後で大きく飛ぶ箇所が {tight_tails} 件あります"),
+            true,
+        ));
+    }
     if overlaps > 0 {
         let label = if keys.is_some() {
             "同じ鍵の重なり・近すぎ"
@@ -586,6 +595,11 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
     if burst_fixed > 0 {
         changed = true;
         actions.push(format!("スライダー終了直後の 3 連打入口 {burst_fixed} 件を円に補正"));
+    }
+    let tight_fixed = flow::calm_tight_tail_sliders(bm);
+    if tight_fixed > 0 {
+        changed = true;
+        actions.push(format!("スライダー終点から 1/8 拍前後で飛ぶ箇所 {tight_fixed} 件を円に補正"));
     }
     let hold_fixed = ai_mania::trim_long_holds(bm);
     if hold_fixed > 0 {

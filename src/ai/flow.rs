@@ -303,8 +303,8 @@ fn cap_fast_tail_jumps(bm: &mut Beatmap) {
             continue;
         }
         let dt = (bm.objects[i + 1].time - bm.objects[i].end()) as f64;
-        // 遅い曲では少しだけ広めを許す
-        let cap = (MAX_FAST_TAIL * (dt / 100.0).clamp(1.0, 1.35)) * size;
+        // 遅い曲では少しだけ広めを許し、1/8 拍前後ではさらに狭める
+        let cap = (MAX_FAST_TAIL * (dt / 100.0).clamp(0.45, 1.35)) * size;
         let from = tail(&bm.objects[i]);
         let to = head(&bm.objects[i + 1]);
         let d = far(from, to);
@@ -656,6 +656,39 @@ fn calm_sliders(bm: &mut Beatmap) {
     }
     // 4. スライダー終了直後に 3 連打以上が来るものは、スライダーを円に直して入りやすくする
     calm_slider_into_burst(bm);
+    // 5. スライダー終点から 1/8 拍前後（<= 0.18拍）で大きく飛ぶものは、スライダーを円に直して無理をなくす
+    calm_tight_tail_sliders(bm);
+}
+
+/// スライダー終点から 1/8 拍前後（<= 0.18拍）で次ノーツが遠く（> 0.75 * size）へ飛ぶ位置を返す。
+pub fn tight_tail_teleport_indices(bm: &Beatmap) -> Vec<usize> {
+    if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
+        return vec![];
+    }
+    let size = 2.0 * radius(bm);
+    let mut out = Vec::new();
+    for i in 0..bm.objects.len().saturating_sub(1) {
+        let (o, next) = (&bm.objects[i], &bm.objects[i + 1]);
+        if o.kind != Kind::Slider || next.kind == Kind::Spinner {
+            continue;
+        }
+        let beat = bm.red_at(next.time as f64).beat_length;
+        let gap = (next.time - o.end()) as f64 / beat;
+        if gap <= 0.18 && far(tail(o), head(next)) > 0.75 * size {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// 1/8 拍直後に遠くへ飛ぶスライダーを円に直し、変換件数を返す。
+pub fn calm_tight_tail_sliders(bm: &mut Beatmap) -> usize {
+    let idxs = tight_tail_teleport_indices(bm);
+    let n = idxs.len();
+    for i in idxs {
+        bm.objects[i] = to_circle(&bm.objects[i]);
+    }
+    n
 }
 
 /// スライダー終了直後（<= 0.55拍）に 3 連打以上が来るノーツ位置を返す。
@@ -1170,5 +1203,27 @@ mod tests {
 
         calm_sliders(&mut bm);
         assert_eq!(bm.objects[tail_idx].kind, Kind::Circle);
+
+        // 1/8 拍直後に遠くへ飛ぶ 3/8 拍スライダーも円になる
+        let mut tight = Beatmap {
+            timing: vec![TimingPoint::red(0.0, 357.14, 4)],
+            cs: 4.0,
+            ar: 9.6,
+            od: 9.1,
+            slider_multiplier: 2.2,
+            ..Default::default()
+        };
+        tight.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(334, 150)],
+            slides: 1,
+            length: 154.0,
+            end_time: 134,
+            ..HitObject::circle(0, 364, 0)
+        });
+        tight.objects.push(HitObject::circle(178, 306, 236));
+        assert_eq!(calm_tight_tail_sliders(&mut tight), 1);
+        assert_eq!(tight.objects[0].kind, Kind::Circle);
     }
 }
