@@ -402,7 +402,7 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             "spinner_short",
             Severity::Warn,
             format!("短すぎるスピナー（0.65秒未満）が {short_spin} 件あります"),
-            false,
+            true,
         ));
     }
     if short_spin_wait > 0 {
@@ -410,7 +410,7 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             "spinner_recovery",
             Severity::Warn,
             format!("スピナー終了直後の間隔が 2 拍未満の箇所が {short_spin_wait} 件あります"),
-            false,
+            true,
         ));
     }
     if breaks_need_sync(bm) {
@@ -718,6 +718,36 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
         actions.push(format!("重なり・近すぎ {overlap_fixed} 件を解消"));
     }
 
+    // 5b. スピナーの長さ・終了後の回復間隔補正
+    if bm.game() == Mode::Std {
+        let mut spin_fixed = 0usize;
+        for i in 0..bm.objects.len() {
+            if bm.objects[i].kind != Kind::Spinner {
+                continue;
+            }
+            let next_t = bm.objects.get(i + 1).map(|n| n.time);
+            let need_end = next_t.map(|t| {
+                let beat = bm.red_at(bm.objects[i].end_time as f64).beat_length;
+                t - (beat * 2.0).ceil() as i32
+            });
+            let o = &mut bm.objects[i];
+            let too_tight = need_end.is_some_and(|w| o.end_time > w);
+            let new_end = need_end.map_or(o.end_time, |w| o.end_time.min(w));
+            if new_end - o.time < 650 {
+                o.kind = Kind::Circle;
+                o.end_time = 0;
+                spin_fixed += 1;
+            } else if too_tight {
+                o.end_time = new_end;
+                spin_fixed += 1;
+            }
+        }
+        if spin_fixed > 0 {
+            changed = true;
+            actions.push(format!("スピナーの長さ・直後間隔 {spin_fixed} 件を補正"));
+        }
+    }
+
     // 6. 休憩区間の同期
     if breaks_need_sync(bm) {
         generate::set_breaks(bm);
@@ -774,6 +804,24 @@ mod tests {
             || f.code == "unsnapped"
             || f.code == "before_start"
             || f.code == "after_end"));
+
+        // スピナーの長さ不足・終了後の回復不足も自動修正できる
+        let mut s_tight = HitObject::circle(0, 256, 192);
+        s_tight.kind = Kind::Spinner;
+        s_tight.end_time = 1500;
+        let mut s_short = HitObject::circle(4000, 256, 192);
+        s_short.kind = Kind::Spinner;
+        s_short.end_time = 4300;
+        let mut sp = std_map(vec![s_tight, HitObject::circle(2000, 100, 100), s_short]);
+        let sp_before = check_map(&sp, 10_000.0);
+        assert!(sp_before.iter().any(|f| f.code == "spinner_recovery" && f.fixable));
+        assert!(sp_before.iter().any(|f| f.code == "spinner_short" && f.fixable));
+        assert!(fix_map(&mut sp, 10_000.0, 1000).0);
+        let sp_after = check_map(&sp, 10_000.0);
+        assert!(!sp_after.iter().any(|f| f.code == "spinner_recovery" || f.code == "spinner_short"));
+        assert_eq!(sp.objects[0].kind, Kind::Spinner);
+        assert_eq!(sp.objects[0].end_time, 1000);
+        assert_eq!(sp.objects[2].kind, Kind::Circle);
     }
 
     #[test]
