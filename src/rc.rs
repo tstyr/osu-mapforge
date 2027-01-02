@@ -338,6 +338,15 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             true,
         ));
     }
+    let burst_entries = flow::slider_into_burst_indices(bm).len();
+    if burst_entries > 0 {
+        out.push(finding(
+            "slider_to_burst",
+            Severity::Warn,
+            format!("スライダー終了直後に 3 連打以上が続く箇所が {burst_entries} 件あります"),
+            true,
+        ));
+    }
     if overlaps > 0 {
         let label = if keys.is_some() {
             "同じ鍵の重なり・近すぎ"
@@ -547,11 +556,16 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
         actions.push(format!("曲範囲外のノーツを修正（削除 {dropped} 件・短縮 {trimmed} 件）"));
     }
 
-    // 2. 極端に遅い・速い・大きすぎるスライダーの自動補正
+    // 2. 極端に遅い・速い・大きすぎるスライダーと直後3連打の自動補正
     let (slow_fixed, fast_scaled) = flow::calm_extreme_sliders(bm);
     if slow_fixed > 0 || fast_scaled > 0 {
         changed = true;
         actions.push(format!("極端なスライダーを補正（円化 {slow_fixed} 件・縮小 {fast_scaled} 件）"));
+    }
+    let burst_fixed = flow::calm_slider_into_burst(bm);
+    if burst_fixed > 0 {
+        changed = true;
+        actions.push(format!("スライダー終了直後の 3 連打入口 {burst_fixed} 件を円に補正"));
     }
 
     // 3. 画面外補正

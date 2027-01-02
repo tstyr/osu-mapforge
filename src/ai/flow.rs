@@ -460,7 +460,6 @@ pub fn calm_extreme_sliders(bm: &mut Beatmap) -> (usize, usize) {
             factor = factor.min(MAX_SLIDER_H / h);
         }
         if factor >= 0.99 {
-            crate::osufile::fit_inside(&mut bm.objects[i]);
             continue;
         }
         let (orig_sv, restore_sv) = sv_pairs[i];
@@ -579,6 +578,15 @@ fn calm_sliders(bm: &mut Beatmap) {
         i = end + 1;
     }
     // 4. スライダー終了直後に 3 連打以上が来るものは、スライダーを円に直して入りやすくする
+    calm_slider_into_burst(bm);
+}
+
+/// スライダー終了直後（<= 0.55拍）に 3 連打以上が来るノーツ位置を返す。
+pub fn slider_into_burst_indices(bm: &Beatmap) -> Vec<usize> {
+    if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
+        return vec![];
+    }
+    let mut out = Vec::new();
     for i in 0..bm.objects.len().saturating_sub(3) {
         if bm.objects[i].kind != Kind::Slider {
             continue;
@@ -586,9 +594,20 @@ fn calm_sliders(bm: &mut Beatmap) {
         let beat = bm.red_at(bm.objects[i + 1].time as f64).beat_length;
         let gap = (bm.objects[i + 1].time - bm.objects[i].end()) as f64 / beat;
         if gap <= SLIDER_TO_BURST_BEATS && runs_on(bm, i + 1) && runs_on(bm, i + 2) {
-            bm.objects[i] = to_circle(&bm.objects[i]);
+            out.push(i);
         }
     }
+    out
+}
+
+/// スライダー終了直後の 3 連打入口を円に直し、変換件数を返す。
+pub fn calm_slider_into_burst(bm: &mut Beatmap) -> usize {
+    let idxs = slider_into_burst_indices(bm);
+    let n = idxs.len();
+    for i in idxs {
+        bm.objects[i] = to_circle(&bm.objects[i]);
+    }
+    n
 }
 
 /// 一緒に動かすノーツのまとまり。連打と、重ねてあるノーツは形を変えない。
