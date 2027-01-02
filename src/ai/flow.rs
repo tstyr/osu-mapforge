@@ -204,10 +204,12 @@ fn thin(bm: &Beatmap, stars: f64, p: Profile, f: &Features) -> Beatmap {
         let near = |g: f64| g / beat < if p.clean { 2.0 } else { 1.1 };
         let before = k > 0 && near((o[a].time - o[all[k - 1].1].time) as f64);
         let after = all.get(k + 1).is_some_and(|n| near((o[n.0].time - o[b].time) as f64));
-        // 立て続けの連打は休む所がないので、先に減らす
+        // 立て続けの連打や非サビの連打を優先して間引き、サビとのメリハリを保つ
         let weight = if p.clean { 1.0 } else { 0.5 };
         let crowd = 1.0 + weight * (before as u8 + after as u8) as f64;
-        weak.push((gone.iter().map(|i| power(o[*i].time)).fold(0.0, f64::max) / crowd, k));
+        let in_kiai = bm.timing.iter().rfind(|t| t.time <= o[a].time as f64 + 1.0).is_some_and(|t| t.kiai);
+        let kiai_keep = if in_kiai { 1.35 } else { 1.0 };
+        weak.push((gone.iter().map(|i| power(o[*i].time)).fold(0.0, f64::max) * kiai_keep / crowd, k));
     }
     weak.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut gone = vec![false; o.len()];
@@ -336,20 +338,20 @@ fn cap_fast_tail_jumps(bm: &mut Beatmap) {
     }
 }
 
-/// 連打（1/4 拍・3連以上）の中で、左右に大きく折り返すジグザグや、★に対して広すぎる間隔をなめらかにする。
-/// ★6.2 以上では元の広い連打をそのまま残す。
+/// 連打（1/4 拍・3連以上）の中で、左右に大きく折り返すジグザグ・不揃いな歩幅・半端な重なりをなめらかにする。
+/// ★6.2 以上では元の広い連打を保ちつつ、急折れや半端な重なりだけを整える。
 fn smooth_streams(bm: &mut Beatmap, stars: f64, p: Profile) {
-    if !p.clean && stars >= 6.2 {
-        return;
-    }
+    let high_std = !p.clean && stars >= 6.2;
     let size = 2.0 * radius(bm);
     let max_step = interp(stars, &STARS, p.stream_step) * size;
+    let min_step = 0.20 * size;
     let all = bursts(bm);
     for (a, b) in all {
         if b - a + 1 < 3 {
             continue;
         }
-        // 急な折り返し（> 約45°）だけを前後の中点へ寄せて、ジグザグを流れる曲線にする
+        // 1. 急な折り返しを前後の中点へ寄せて、ジグザグを流れる曲線にする
+        let min_cos = if high_std { 0.35 } else { 0.78 };
         for _ in 0..2 {
             let snap: Vec<P> = bm.objects[a..=b].iter().map(head).collect();
             for k in 1..snap.len() - 1 {
@@ -365,7 +367,7 @@ fn smooth_streams(bm: &mut Beatmap, stars: f64, p: Profile) {
                     continue;
                 }
                 let cos = (v1.0 * v2.0 + v1.1 * v2.1) / (n1 * n2);
-                if cos < 0.7 {
+                if cos < min_cos {
                     let mid = ((prev.0 + next.0) * 0.5, (prev.1 + next.1) * 0.5);
                     let x = (cur.0 * 0.35 + mid.0 * 0.65).round().clamp(20.0, WIDTH - 20.0) as i32;
                     let y = (cur.1 * 0.35 + mid.1 * 0.65).round().clamp(20.0, HEIGHT - 20.0) as i32;
@@ -373,7 +375,15 @@ fn smooth_streams(bm: &mut Beatmap, stars: f64, p: Profile) {
                 }
             }
         }
-        // それでも広すぎる1歩があれば、★相応の上限まで寄せる
+        // 2. 非スタック連打の歩幅のバラつきと、4px〜0.16d の半端な重なりを整える
+        let mut non_stack: Vec<f64> = (a + 1..=b)
+            .map(|idx| far(head(&bm.objects[idx - 1]), head(&bm.objects[idx])))
+            .filter(|&d| d > 4.0)
+            .collect();
+        non_stack.sort_by(f64::total_cmp);
+        let med_step = (!non_stack.is_empty()).then(|| {
+            non_stack[non_stack.len() / 2].clamp(min_step, if high_std { 0.85 * size } else { max_step })
+        });
         for idx in (a + 1)..=b {
             if bm.objects[idx].kind != Kind::Circle {
                 continue;
@@ -381,11 +391,60 @@ fn smooth_streams(bm: &mut Beatmap, stars: f64, p: Profile) {
             let prev = head(&bm.objects[idx - 1]);
             let cur = head(&bm.objects[idx]);
             let d = far(prev, cur);
-            if d > max_step && d > 1e-6 {
-                let k = max_step / d;
+            if d <= 4.0 {
+                continue;
+            }
+            let want = if d < 0.16 * size {
+                min_step
+            } else if !high_std && d > max_step {
+                max_step
+            } else if !high_std && let Some(m) = med_step {
+                (d * 0.55 + m * 0.45).min(max_step)
+            } else {
+                d
+            };
+            if (want - d).abs() > 1.0 && d > 1e-6 {
+                let k = want / d;
                 let x = (prev.0 + (cur.0 - prev.0) * k).round().clamp(20.0, WIDTH - 20.0) as i32;
                 let y = (prev.1 + (cur.1 - prev.1) * k).round().clamp(20.0, HEIGHT - 20.0) as i32;
                 (bm.objects[idx].x, bm.objects[idx].y) = (x, y);
+            }
+        }
+    }
+}
+
+/// 画面の端（外枠 16px 未満）に張り付いたノーツやスライダーを少し内側へ戻し、窮屈な端押しを減らす。
+fn pull_off_walls(bm: &mut Beatmap) {
+    const RIM: f64 = 16.0;
+    for g in groups(bm) {
+        let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for p in bm.objects[g.notes.clone()].iter().flat_map(|o| match o.kind {
+            Kind::Slider => curve_path(o, 8.0),
+            _ => vec![head(o)],
+        }) {
+            (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
+        }
+        let span_x = hi.0 - lo.0;
+        let span_y = hi.1 - lo.1;
+        let dx = if lo.0 < RIM && hi.0 + (RIM - lo.0) <= WIDTH - RIM && span_x <= WIDTH - 2.0 * RIM {
+            (RIM - lo.0).round() as i32
+        } else if hi.0 > WIDTH - RIM && lo.0 - (hi.0 - (WIDTH - RIM)) >= RIM && span_x <= WIDTH - 2.0 * RIM {
+            ((WIDTH - RIM) - hi.0).round() as i32
+        } else {
+            0
+        };
+        let dy = if lo.1 < RIM && hi.1 + (RIM - lo.1) <= HEIGHT - RIM && span_y <= HEIGHT - 2.0 * RIM {
+            (RIM - lo.1).round() as i32
+        } else if hi.1 > HEIGHT - RIM && lo.1 - (hi.1 - (HEIGHT - RIM)) >= RIM && span_y <= HEIGHT - 2.0 * RIM
+        {
+            ((HEIGHT - RIM) - hi.1).round() as i32
+        } else {
+            0
+        };
+        if dx != 0 || dy != 0 {
+            for o in &mut bm.objects[g.notes] {
+                (o.x, o.y) = (o.x + dx, o.y + dy);
+                o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
             }
         }
     }
@@ -852,6 +911,15 @@ fn reshape_weird_slider(o: &HitObject, next_head: Option<P>) -> Option<HitObject
         let d = far(a, b).max(1.0);
         let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
         let n = (-(b.1 - a.1) / d, (b.0 - a.0) / d);
+        if let Some(nh) = next_head.filter(|&p| o.slides % 2 == 1 && far(b, p) >= 12.0) {
+            // 次のノーツ方向へ向かってカーブが抜ける側を優先しつつ、極端に壁寄りなら内側を選ぶ
+            let dir_to_next = (nh.0 - b.0, nh.1 - b.1);
+            let side_to_next = dir_to_next.0 * n.0 + dir_to_next.1 * n.1;
+            let mid_in = (center.0 - mid.0) * n.0 + (center.1 - mid.1) * n.1;
+            if side_to_next * mid_in >= 0.0 {
+                return if side_to_next >= 0.0 { [1.0, -1.0] } else { [-1.0, 1.0] };
+            }
+        }
         if (center.0 - mid.0) * n.0 + (center.1 - mid.1) * n.1 >= 0.0 { [1.0, -1.0] } else { [-1.0, 1.0] }
     };
 
@@ -1118,12 +1186,13 @@ fn groups(bm: &Beatmap) -> Vec<Group> {
         }) {
             (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
         }
+        const EDGE_PAD: f64 = 18.0;
         out.push(Group {
             time: o[notes.start].time as f64,
             at: (at.0 / n as f64, at.1 / n as f64),
-            // もともとはみ出しているものは、それ以上は出さない
-            low: ((-lo.0).min(0.0).ceil(), (-lo.1).min(0.0).ceil()),
-            high: ((WIDTH - hi.0).max(0.0).floor(), (HEIGHT - hi.1).max(0.0).floor()),
+            // 端へ広げるときも 18px 以上の余白を残し、すでにはみ出しているものはそれ以上出さない
+            low: ((EDGE_PAD - lo.0).min(0.0).ceil(), (EDGE_PAD - lo.1).min(0.0).ceil()),
+            high: ((WIDTH - EDGE_PAD - hi.0).max(0.0).floor(), (HEIGHT - EDGE_PAD - hi.1).max(0.0).floor()),
             notes,
         });
     }
@@ -1131,11 +1200,46 @@ fn groups(bm: &Beatmap) -> Vec<Group> {
 }
 
 /// まとまりどうしの間を share 倍にする。大きな流れと、すでに大きいジャンプは保ち、
-/// 小さすぎる所を中心にバランスよく整える。
+/// 小さすぎる所を中心にバランスよく整え、サビ (kiai) は人気良譜面の中央値 (1.23倍) になるようメリハリをつける。
 fn spread(bm: &Beatmap, groups: &[Group], share: f64, p: Profile) -> Beatmap {
+    const WANT_KIAI_RATIO: f64 = 1.26;
     let size = 2.0 * radius(bm);
+    let is_kiai = |t: f64| bm.timing.iter().rfind(|tp| tp.time <= t + 1.0).is_some_and(|tp| tp.kiai);
+    let median = |mut v: Vec<f64>| -> Option<f64> {
+        v.sort_by(f64::total_cmp);
+        (v.len() >= 6).then(|| v[v.len() / 2])
+    };
+    let (mut kj, mut cj) = (Vec::new(), Vec::new());
+    for w in bm.objects.windows(2) {
+        if w.iter().any(|o| o.kind == Kind::Spinner) {
+            continue;
+        }
+        let beats = (w[1].time - w[0].end()) as f64 / bm.red_at(w[1].time as f64).beat_length;
+        if !(0.43..=0.57).contains(&beats) {
+            continue;
+        }
+        let d = far(tail(&w[0]), head(&w[1])) / size.max(1.0);
+        if is_kiai(w[1].time as f64) { kj.push(d) } else { cj.push(d) }
+    }
+    let (contrast, kiai_mult, calm_mult) = match (median(kj), median(cj)) {
+        (Some(k), Some(c)) if c > 0.1 && k > 0.1 => {
+            let boost = (WANT_KIAI_RATIO / (k / c)).clamp(0.95, 1.65);
+            (true, boost.sqrt().clamp(0.98, 1.26), (1.0 / boost.sqrt()).clamp(0.76, 1.02))
+        }
+        _ => {
+            let has_k = groups.iter().any(|g| is_kiai(g.time));
+            let has_c = groups.iter().any(|g| !is_kiai(g.time));
+            if has_k && has_c { (true, 1.15, 0.85) } else { (false, 1.0, 1.0) }
+        }
+    };
     let mut objects = bm.objects.clone();
     for g in groups {
+        let g_share = if contrast {
+            let mult = if is_kiai(g.time) { kiai_mult } else { calm_mult };
+            (share * mult).clamp(NARROW, p.wide + 0.25)
+        } else {
+            share
+        };
         let near = groups.partition_point(|x| x.time <= g.time - AROUND)
             ..groups.partition_point(|x| x.time < g.time + AROUND);
         let (mut sum, mut all) = ((0.0, 0.0), 0.0);
@@ -1147,11 +1251,11 @@ fn spread(bm: &Beatmap, groups: &[Group], share: f64, p: Profile) -> Beatmap {
         let off = (g.at.0 - mid.0, g.at.1 - mid.1);
         let far_d = off.0.hypot(off.1) / size.max(1.0);
         // 広げるときだけ、すでに大きい所は抑える。狭めるときは全体に同じだけ効かせる。
-        let amount = if share > 1.0 {
+        let amount = if g_share > 1.0 {
             let keep = ((p.big_stop - far_d) / (p.big_stop - p.big_from)).clamp(0.0, 1.0);
-            1.0 + (share - 1.0) * keep
+            1.0 + (g_share - 1.0) * keep
         } else {
-            share
+            g_share
         };
         let push = (amount - 1.0) * far_d;
         let scale = if push.abs() > p.max_push { p.max_push / push.abs() } else { 1.0 };
@@ -1188,6 +1292,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Be
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, ref_stars, p);
+    pull_off_walls(&mut bm);
     calm_sudden_fast_moves(&mut bm, ref_stars);
     let groups = groups(&bm);
     let (mut low, mut high) = limits(&bm, ref_stars, p);
@@ -1240,6 +1345,7 @@ pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features, cle
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, stars, p);
+    pull_off_walls(&mut bm);
     calm_sudden_fast_moves(&mut bm, stars);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, p.wide), p),
@@ -1653,5 +1759,43 @@ mod tests {
         assert_eq!(calm_slider_into_burst(&mut long_gap), 1);
         let max_gap = long_gap.objects.windows(2).map(|w| w[1].time - w[0].end()).max().unwrap_or(0);
         assert!(max_gap <= 500, "long slider collapse left gap={max_gap}ms");
+    }
+
+    #[test]
+    fn gives_kiai_contrast_and_keeps_wall_margin() {
+        let mut wall = busy(1.2);
+        wall.objects[0].x = 2;
+        wall.objects[1].x = 2;
+        pull_off_walls(&mut wall);
+        assert!(wall.objects[0].x >= 14);
+
+        let mut bm = busy(1.6);
+        bm.objects.retain(|o| (o.time - 2000) % (BEAT / 2.0) as i32 == 0);
+        let mid_t = bm.objects[bm.objects.len() / 2].time as f64;
+        bm.timing.push(TimingPoint {
+            time: mid_t,
+            beat_length: -100.0,
+            meter: 4,
+            sample_set: 2,
+            volume: 80,
+            uninherited: false,
+            kiai: true,
+        });
+        let g = groups(&bm);
+        let out = spread(&bm, &g, 1.0, Profile::STANDARD);
+        let med_jump = |want_kiai: bool| -> f64 {
+            let mut ds: Vec<f64> = out
+                .objects
+                .windows(2)
+                .filter(|w| {
+                    let k = out.timing.iter().rfind(|tp| tp.time <= w[1].time as f64 + 1.0).unwrap().kiai;
+                    k == want_kiai && (w[1].time - w[0].end()) >= 150
+                })
+                .map(|w| far(head(&w[0]), head(&w[1])))
+                .collect();
+            ds.sort_by(f64::total_cmp);
+            ds[ds.len() / 2]
+        };
+        assert!(med_jump(true) > med_jump(false) * 1.15, "{} vs {}", med_jump(true), med_jump(false));
     }
 }
