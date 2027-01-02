@@ -32,6 +32,8 @@ const BIG_STOP: f64 = 2.6;
 const MAX_PUSH: f64 = 0.45;
 /// スライダーの終わりから 1/4 拍前後で次に来るノーツが離れすぎているときの上限（直径が1）
 const MAX_FAST_TAIL: f64 = 1.15;
+/// これ以下（拍）の極端に短いスライダーは、すぐ離す必要があり遊びにくいので円にする
+const MIN_SLIDER_BEATS: f64 = 0.18;
 /// 短いスライダー同士が近いタイミングで重なるとき（頭どうしがこれ未満、直径が1）は、
 /// 片方を円にして読みやすくする。
 const SLIDER_OVERLAP: f64 = 0.5;
@@ -206,6 +208,7 @@ fn tight_after_slider(bm: &Beatmap, i: usize) -> bool {
 
 /// スライダー終わりからすぐ次に来るノーツが画面端へ大きく飛ぶのを抑える。
 /// ★計算にはほとんど響かないのに、実際に遊ぶと ★+1 以上に難しく感じる原因になる。
+/// 後ろに続く 1/4 拍のつながりも一緒に動かすことで、途中の間隔を引き裂かないようにする。
 fn cap_fast_tail_jumps(bm: &mut Beatmap) {
     let size = 2.0 * radius(bm);
     for i in 0..bm.objects.len().saturating_sub(1) {
@@ -223,19 +226,26 @@ fn cap_fast_tail_jumps(bm: &mut Beatmap) {
         }
         let target = (from.0 + (to.0 - from.0) * (cap / d), from.1 + (to.1 - from.1) * (cap / d));
         let (dx, dy) = ((target.0 - to.0).round() as i32, (target.1 - to.1).round() as i32);
-        let o = &mut bm.objects[i + 1];
-        // スライダー本体は形を保ったまま、画面内に収まる範囲で寄せる
+        let mut end = i + 1;
+        while end + 1 < bm.objects.len()
+            && (runs_on(bm, end) || stacked(bm, end) || tight_after_slider(bm, end))
+        {
+            end += 1;
+        }
+        // つながったまとまり全体を、形を保ったまま画面内に収まる範囲で寄せる
         let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
-        for p in match o.kind {
+        for p in bm.objects[i + 1..=end].iter().flat_map(|o| match o.kind {
             Kind::Slider => curve_path(o, 8.0),
             _ => vec![head(o)],
-        } {
+        }) {
             (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
         }
         let dx = dx.clamp((-lo.0).min(0.0).ceil() as i32, (WIDTH - hi.0).max(0.0).floor() as i32);
         let dy = dy.clamp((-lo.1).min(0.0).ceil() as i32, (HEIGHT - hi.1).max(0.0).floor() as i32);
-        (o.x, o.y) = (o.x + dx, o.y + dy);
-        o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+        for o in &mut bm.objects[i + 1..=end] {
+            (o.x, o.y) = (o.x + dx, o.y + dy);
+            o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+        }
     }
 }
 
@@ -309,6 +319,16 @@ fn to_circle(o: &HitObject) -> HitObject {
 /// ところどころの 2〜4 連続のスライダーはそのまま残す。
 fn calm_sliders(bm: &mut Beatmap) {
     let size = 2.0 * radius(bm);
+    // 0. 1/8 拍などの極端に短いスライダーは、すぐ離す必要があり遊びにくいので円にする
+    for i in 0..bm.objects.len() {
+        if bm.objects[i].kind != Kind::Slider {
+            continue;
+        }
+        let beat = bm.red_at(bm.objects[i].time as f64).beat_length;
+        if (bm.objects[i].end() - bm.objects[i].time) as f64 <= MIN_SLIDER_BEATS * beat {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+        }
+    }
     // 1. 近い時間で頭どうしがほぼ重なるスライダーは、後ろのほうを円にする
     for i in 0..bm.objects.len().saturating_sub(1) {
         if bm.objects[i].kind != Kind::Slider || bm.objects[i + 1].kind != Kind::Slider {
@@ -468,9 +488,9 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
     // 元の★が目標より低いとき、目標に合わせて連打やジャンプを過大に残さない
     let ref_stars = check::stars(bm)?.min(stars);
     let mut bm = thin(bm, ref_stars, interp(ref_stars, &STARS, &BURSTS), f);
-    smooth_streams(&mut bm, ref_stars);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
+    smooth_streams(&mut bm, ref_stars);
     let groups = groups(&bm);
     let (mut low, mut high) = limits(&bm, ref_stars);
     // 元のジャンプが同じ★の人の譜面より大きすぎるときは、狙いに届かなくても少し抑える
@@ -507,9 +527,9 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
 /// 短い範囲の★は当てにならないので、★ではなく幅をそろえる。
 pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
     let mut bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
-    smooth_streams(&mut bm, stars);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
+    smooth_streams(&mut bm, stars);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
         _ => bm,
@@ -686,6 +706,56 @@ mod tests {
         assert!(after <= MAX_FAST_TAIL + 0.05, "{after}");
         assert_eq!(bm.objects[0].time, 73414);
         assert_eq!(bm.objects[1].time, 73602);
+    }
+
+    #[test]
+    fn calms_ultra_short_sliders() {
+        let timing = vec![TimingPoint::red(0.0, 400.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.3, od: 8.8, slider_multiplier: 2.5, ..Default::default() };
+        let slider = |t: i32, x: i32, y: i32, len: i32| HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(x + 40, y)],
+            slides: 1,
+            length: 40.0,
+            end_time: t + len,
+            ..HitObject::circle(t, x, y)
+        };
+        bm.objects.push(slider(1000, 150, 150, 50)); // 0.125拍 -> 円
+        bm.objects.push(slider(1200, 200, 150, 200)); // 0.5拍 -> スライダーのまま
+        calm_sliders(&mut bm);
+        assert_eq!(bm.objects[0].kind, Kind::Circle);
+        assert_eq!(bm.objects[1].kind, Kind::Slider);
+    }
+
+    #[test]
+    fn fast_tail_cap_keeps_following_chain_intact() {
+        let timing = vec![TimingPoint::red(0.0, 400.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.3, od: 8.8, slider_multiplier: 2.5, ..Default::default() };
+        // スライダーの終わりから 100ms 後に離れた 1/4 拍連打が続くとき、連打の内部間隔を引き裂かない
+        let slider = HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(40, 200)],
+            slides: 1,
+            length: 60.0,
+            end_time: 1100,
+            ..HitObject::circle(1000, 100, 200)
+        };
+        bm.objects.push(slider);
+        bm.objects.push(HitObject::circle(1200, 300, 200));
+        bm.objects.push(HitObject::circle(1300, 325, 200));
+        bm.objects.push(HitObject::circle(1400, 350, 200));
+        let size = 2.0 * radius(&bm);
+        let d_bc_before = far(head(&bm.objects[1]), head(&bm.objects[2]));
+        let d_cd_before = far(head(&bm.objects[2]), head(&bm.objects[3]));
+        cap_fast_tail_jumps(&mut bm);
+        let after = far(tail(&bm.objects[0]), head(&bm.objects[1])) / size;
+        assert!(after <= MAX_FAST_TAIL + 0.05, "{after}");
+        assert!((far(head(&bm.objects[1]), head(&bm.objects[2])) - d_bc_before).abs() < 1.5);
+        assert!((far(head(&bm.objects[2]), head(&bm.objects[3])) - d_cd_before).abs() < 1.5);
     }
 
     #[test]
