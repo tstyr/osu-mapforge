@@ -503,7 +503,12 @@ impl Model {
     }
 
     fn check(&mut self, i: usize) -> Result<f32> {
-        let (n, want) = probes(self.rules)[i];
+        let (n, base_want) = probes(self.rules)[i];
+        let want: Vec<f32> = if self.gpu.is_some() && self.dir.join("custom").is_file() {
+            Self::load(self.rules, None)?.probe(n)?
+        } else {
+            base_want.to_vec()
+        };
         let mut worst = 0f32;
         for (a, b) in self.probe(n)?.iter().zip(want) {
             if a.is_nan() || (a - b).abs() > 1.0 {

@@ -169,7 +169,7 @@ pub fn ready(rules: Ruleset) -> bool {
     static STAMPS: LazyLock<[String; 4]> = LazyLock::new(|| Ruleset::ALL.map(stamp));
     let want = &STAMPS[rules as usize];
     let dir = model_dir(rules);
-    fs::read_to_string(dir.join("ready")).is_ok_and(|s| s == *want)
+    (dir.join("custom").is_file() || fs::read_to_string(dir.join("ready")).is_ok_and(|s| s == *want))
         && ["encoder.onnx", "decoder.onnx", "encoder.bin", "decoder.bin", "mel.bin"]
             .iter()
             .all(|f| dir.join(f).is_file())
