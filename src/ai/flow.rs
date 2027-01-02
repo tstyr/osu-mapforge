@@ -15,6 +15,8 @@ const STARS: [f64; 5] = [2.5, 3.4, 4.6, 5.9, 7.0];
 const BURSTS: [f64; 5] = [6.0, 13.0, 23.5, 36.0, 60.0];
 /// 1/2 拍のジャンプの大きさ（ノーツの直径が 1）。人の譜面の中央
 const JUMPS: [f64; 5] = [1.0, 1.2, 1.85, 2.2, 2.4];
+/// 連打（1/4 拍間隔）の1歩の間隔の上限（ノーツの直径が 1）。★5台で広いジグザグ連打になりすぎないようにする
+const STREAM_STEP: [f64; 5] = [0.22, 0.28, 0.35, 0.44, 0.58];
 /// これより長い連打は流れとして作られたものなので、残す
 const SHORT: usize = 4;
 /// ジャンプの幅の倍率の範囲（広げすぎると全部ジャンプになって遊びにくくなる）
@@ -230,6 +232,61 @@ fn cap_fast_tail_jumps(bm: &mut Beatmap) {
     }
 }
 
+/// 連打（1/4 拍・3連以上）の中で、左右に大きく折り返すジグザグや、★に対して広すぎる間隔をなめらかにする。
+/// ★6.2 以上では元の広い連打をそのまま残す。
+fn smooth_streams(bm: &mut Beatmap, stars: f64) {
+    if stars >= 6.2 {
+        return;
+    }
+    let size = 2.0 * radius(bm);
+    let max_step = interp(stars, &STARS, &STREAM_STEP) * size;
+    let all = bursts(bm);
+    for (a, b) in all {
+        if b - a + 1 < 3 {
+            continue;
+        }
+        // 急な折り返し（> 約45°）だけを前後の中点へ寄せて、ジグザグを流れる曲線にする
+        for _ in 0..2 {
+            let snap: Vec<P> = bm.objects[a..=b].iter().map(head).collect();
+            for k in 1..snap.len() - 1 {
+                let idx = a + k;
+                if bm.objects[idx].kind != Kind::Circle {
+                    continue;
+                }
+                let (prev, cur, next) = (snap[k - 1], snap[k], snap[k + 1]);
+                let v1 = (cur.0 - prev.0, cur.1 - prev.1);
+                let v2 = (next.0 - cur.0, next.1 - cur.1);
+                let (n1, n2) = (v1.0.hypot(v1.1), v2.0.hypot(v2.1));
+                if n1.max(n2) <= 0.25 * size || n1 < 1e-6 || n2 < 1e-6 {
+                    continue;
+                }
+                let cos = (v1.0 * v2.0 + v1.1 * v2.1) / (n1 * n2);
+                if cos < 0.7 {
+                    let mid = ((prev.0 + next.0) * 0.5, (prev.1 + next.1) * 0.5);
+                    let x = (cur.0 * 0.35 + mid.0 * 0.65).round().clamp(20.0, WIDTH - 20.0) as i32;
+                    let y = (cur.1 * 0.35 + mid.1 * 0.65).round().clamp(20.0, HEIGHT - 20.0) as i32;
+                    (bm.objects[idx].x, bm.objects[idx].y) = (x, y);
+                }
+            }
+        }
+        // それでも広すぎる1歩があれば、★相応の上限まで寄せる
+        for idx in (a + 1)..=b {
+            if bm.objects[idx].kind != Kind::Circle {
+                continue;
+            }
+            let prev = head(&bm.objects[idx - 1]);
+            let cur = head(&bm.objects[idx]);
+            let d = far(prev, cur);
+            if d > max_step && d > 1e-6 {
+                let k = max_step / d;
+                let x = (prev.0 + (cur.0 - prev.0) * k).round().clamp(20.0, WIDTH - 20.0) as i32;
+                let y = (prev.1 + (cur.1 - prev.1) * k).round().clamp(20.0, HEIGHT - 20.0) as i32;
+                (bm.objects[idx].x, bm.objects[idx].y) = (x, y);
+            }
+        }
+    }
+}
+
 /// 一緒に動かすノーツのまとまり。連打と、重ねてあるノーツは形を変えない。
 struct Group {
     notes: std::ops::Range<usize>,
@@ -322,6 +379,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
     // 元の★が目標より低いとき、目標に合わせて連打やジャンプを過大に残さない
     let ref_stars = check::stars(bm)?.min(stars);
     let mut bm = thin(bm, ref_stars, interp(ref_stars, &STARS, &BURSTS), f);
+    smooth_streams(&mut bm, ref_stars);
     cap_fast_tail_jumps(&mut bm);
     let groups = groups(&bm);
     let (mut low, mut high) = limits(&bm, ref_stars);
@@ -359,6 +417,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
 /// 短い範囲の★は当てにならないので、★ではなく幅をそろえる。
 pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
     let mut bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    smooth_streams(&mut bm, stars);
     cap_fast_tail_jumps(&mut bm);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
@@ -430,6 +489,43 @@ mod tests {
             }
         }
         assert!(jump(&new).unwrap() > 1.3 * jump(&old).unwrap(), "{:?} {:?}", jump(&old), jump(&new));
+    }
+
+    #[test]
+    fn smooths_zigzag_spaced_streams() {
+        let timing = vec![TimingPoint::red(0.0, 375.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.4, od: 8.9, slider_multiplier: 1.6, ..Default::default() };
+        // サラダボウル [Extra] 1:18.85-1:19.60 の実例: 左右に振る 9 連のジグザグ連打
+        let pts = [
+            (78852, 258, 123),
+            (78945, 226, 155),
+            (79039, 258, 171),
+            (79133, 290, 187),
+            (79227, 258, 203),
+            (79320, 226, 219),
+            (79414, 258, 235),
+            (79508, 290, 251),
+            (79602, 258, 267),
+        ];
+        for (t, x, y) in pts {
+            bm.objects.push(HitObject::circle(t, x, y));
+        }
+        let size = 2.0 * radius(&bm);
+        let max_step = |b: &Beatmap| {
+            b.objects.windows(2).map(|w| far(head(&w[0]), head(&w[1])) / size).fold(0.0, f64::max)
+        };
+        let swing = |b: &Beatmap| b.objects.iter().map(|o| (o.x - 258).abs()).max().unwrap();
+        let before_step = max_step(&bm);
+        assert!(before_step > 0.55 && swing(&bm) == 32);
+        smooth_streams(&mut bm, 5.5);
+        assert!(max_step(&bm) <= 0.42, "{}", max_step(&bm));
+        assert!(swing(&bm) < 16, "zigzag should soften: {}", swing(&bm));
+        // 時刻は一切変えない
+        assert_eq!(
+            bm.objects.iter().map(|o| o.time).collect::<Vec<_>>(),
+            pts.iter().map(|p| p.0).collect::<Vec<_>>()
+        );
     }
 
     #[test]
