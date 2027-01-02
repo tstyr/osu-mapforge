@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::ai::flow;
 use crate::generate;
 use crate::osufile::{Beatmap, HEIGHT, Kind, Mode, WIDTH, curve_path, fit_inside};
 use crate::roman::romanize;
@@ -208,6 +209,7 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
     }
 
     let (mut oob, mut before, mut after, mut bad_slider) = (0usize, 0usize, 0usize, 0usize);
+    let (mut fast_slider, mut slow_slider) = (0usize, 0usize);
     let (mut unsnapped, mut unsnapped_fixable) = (0usize, 0usize);
     let (mut overlaps, mut overlaps_fixable) = (0usize, 0usize);
     let (mut short_spin, mut short_spin_wait) = (0usize, 0usize);
@@ -238,6 +240,15 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
         }
         if o.kind == Kind::Slider && (o.time as f64 + bm.slider_duration(o) - o.end_time as f64).abs() > 3.0 {
             bad_slider += 1;
+        }
+        if bm.game() == Mode::Std && o.kind == Kind::Slider {
+            let dur = (o.end() - o.time).max(1);
+            let px_s = o.length * o.slides.max(1) as f64 * 1000.0 / dur as f64;
+            if (dur >= flow::SLOW_SLIDER_MS && px_s < flow::SLOW_SLIDER_PX_S) || dur > flow::MAX_SLIDER_MS {
+                slow_slider += 1;
+            } else if px_s > flow::MAX_SLIDER_PX_S + 200.0 {
+                fast_slider += 1;
+            }
         }
         if bm.game() == Mode::Std && o.kind == Kind::Spinner {
             if o.end_time - o.time < 650 {
@@ -308,6 +319,22 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             "slider_duration",
             Severity::Error,
             format!("長さと速度が合わないスライダーが {bad_slider} 件あります"),
+            true,
+        ));
+    }
+    if slow_slider > 0 {
+        out.push(finding(
+            "slider_too_slow",
+            Severity::Warn,
+            format!("極端に遅い・長すぎるスライダーが {slow_slider} 件あります"),
+            true,
+        ));
+    }
+    if fast_slider > 0 {
+        out.push(finding(
+            "slider_too_fast",
+            Severity::Warn,
+            format!("速すぎるスライダー（1350px/秒超）が {fast_slider} 件あります"),
             true,
         ));
     }
@@ -520,7 +547,14 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
         actions.push(format!("曲範囲外のノーツを修正（削除 {dropped} 件・短縮 {trimmed} 件）"));
     }
 
-    // 2. 画面外補正
+    // 2. 極端に遅い・速い・大きすぎるスライダーの自動補正
+    let (slow_fixed, fast_scaled) = flow::calm_extreme_sliders(bm);
+    if slow_fixed > 0 || fast_scaled > 0 {
+        changed = true;
+        actions.push(format!("極端なスライダーを補正（円化 {slow_fixed} 件・縮小 {fast_scaled} 件）"));
+    }
+
+    // 3. 画面外補正
     let flat = bm.game() == Mode::Catch;
     let mut moved = 0usize;
     for o in &mut bm.objects {

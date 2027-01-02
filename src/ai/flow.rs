@@ -45,6 +45,16 @@ const KICK_SLIDER_BEATS: f64 = 0.28;
 const MAX_FAST_TAIL: f64 = 1.15;
 /// これ以下（拍）の極端に短いスライダーは、すぐ離す必要があり遊びにくいので円にする
 const MIN_SLIDER_BEATS: f64 = 0.18;
+/// スライダーの最大速さ（px/秒）。これを超える速すぎるスライダーは形ごと縮めて緑線SVを下げる
+pub const MAX_SLIDER_PX_S: f64 = 1150.0;
+const MAX_SLIDER_W: f64 = 472.0;
+const MAX_SLIDER_H: f64 = 344.0;
+/// 極端に遅い・長すぎる暴走スライダーを円に直す基準
+pub const SLOW_SLIDER_MS: i32 = 1500;
+pub const SLOW_SLIDER_PX_S: f64 = 150.0;
+pub const MAX_SLIDER_MS: i32 = 4000;
+/// スライダー終了直後に 3 連打以上が来るのを避ける間隔（拍）
+const SLIDER_TO_BURST_BEATS: f64 = 0.55;
 
 #[derive(Clone, Copy)]
 struct Profile {
@@ -384,6 +394,111 @@ fn calm_kicksliders(bm: &mut Beatmap) {
     }
 }
 
+fn set_sv_at(bm: &mut Beatmap, time: f64, sv: f64) {
+    let beat_length = -100.0 / sv.clamp(0.1, 10.0);
+    if let Some(p) = bm.timing.iter_mut().find(|p| !p.uninherited && (p.time - time).abs() <= 1.0) {
+        p.beat_length = beat_length;
+        return;
+    }
+    let inherit = bm.timing.iter().take_while(|p| p.time <= time + 1.0).last().cloned();
+    let (meter, sample_set, volume, kiai) =
+        inherit.map_or((4, 2, 60, false), |p| (p.meter, p.sample_set, p.volume, p.kiai));
+    let tp = crate::osufile::TimingPoint {
+        time,
+        beat_length,
+        meter,
+        sample_set,
+        volume,
+        uninherited: false,
+        kiai,
+    };
+    let idx = bm.timing.partition_point(|p| p.time < time || (p.time <= time + 1.0 && p.uninherited));
+    bm.timing.insert(idx, tp);
+}
+
+/// 暴走した極端に遅い・長いスライダーを円に直し、速すぎる／画面に収まらないスライダーは
+/// 緑線 SV と形を同じ比率で縮めて遊びやすくする。(円化件数, 縮小件数) を返す。
+pub fn calm_extreme_sliders(bm: &mut Beatmap) -> (usize, usize) {
+    if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
+        return (0, 0);
+    }
+    let first_red = bm.timing.iter().find(|p| p.uninherited).map_or(0.0, |p| p.time);
+    let sv_pairs: Vec<(f64, f64)> =
+        bm.objects.iter().map(|o| (bm.sv_at(o.time as f64), bm.sv_at(o.end() as f64))).collect();
+    let mut slowed = 0usize;
+    let mut scaled = 0usize;
+    for i in 0..bm.objects.len() {
+        if bm.objects[i].kind != Kind::Slider {
+            continue;
+        }
+        let dur = (bm.objects[i].end() - bm.objects[i].time).max(1);
+        let total_len = bm.objects[i].length * bm.objects[i].slides.max(1) as f64;
+        let px_s = total_len * 1000.0 / dur as f64;
+        if (dur >= SLOW_SLIDER_MS && px_s < SLOW_SLIDER_PX_S) || dur > MAX_SLIDER_MS {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+            crate::osufile::fit_inside(&mut bm.objects[i]);
+            slowed += 1;
+            continue;
+        }
+        let pts = curve_path(&bm.objects[i], 8.0);
+        let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(px, py) in &pts {
+            lo_x = lo_x.min(px);
+            hi_x = hi_x.max(px);
+            lo_y = lo_y.min(py);
+            hi_y = hi_y.max(py);
+        }
+        let (w, h) = ((hi_x - lo_x).max(0.0), (hi_y - lo_y).max(0.0));
+        let mut factor = 1.0f64;
+        if px_s > MAX_SLIDER_PX_S {
+            factor = factor.min(MAX_SLIDER_PX_S / px_s);
+        }
+        if w > MAX_SLIDER_W {
+            factor = factor.min(MAX_SLIDER_W / w);
+        }
+        if h > MAX_SLIDER_H {
+            factor = factor.min(MAX_SLIDER_H / h);
+        }
+        if factor >= 0.99 {
+            crate::osufile::fit_inside(&mut bm.objects[i]);
+            continue;
+        }
+        let (orig_sv, restore_sv) = sv_pairs[i];
+        let o_time = bm.objects[i].time as f64;
+        let o_end = bm.objects[i].end_time as f64;
+        if o_time + 1.0 < first_red || orig_sv * factor < 0.1 {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+            crate::osufile::fit_inside(&mut bm.objects[i]);
+            slowed += 1;
+            continue;
+        }
+        let new_sv = (orig_sv * factor).clamp(0.1, 10.0);
+        let k = new_sv / orig_sv;
+        let (hx, hy) = (bm.objects[i].x as f64, bm.objects[i].y as f64);
+        bm.objects[i].length *= k;
+        for p in &mut bm.objects[i].points {
+            p.0 = (hx + (p.0 as f64 - hx) * k).round() as i32;
+            p.1 = (hy + (p.1 as f64 - hy) * k).round() as i32;
+        }
+        if bm.objects[i].points.iter().all(|p| *p == (bm.objects[i].x, bm.objects[i].y)) {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+            crate::osufile::fit_inside(&mut bm.objects[i]);
+            slowed += 1;
+            continue;
+        }
+        crate::osufile::fit_inside(&mut bm.objects[i]);
+        let has_tp_at_end = bm.timing.iter().any(|p| p.time > o_time + 1.0 && p.time <= o_end + 2.0);
+        set_sv_at(bm, o_time, new_sv);
+        if !has_tp_at_end {
+            set_sv_at(bm, o_end + 1.0, restore_sv);
+        }
+        let want_end = (bm.objects[i].time as f64 + bm.slider_duration(&bm.objects[i])).round() as i32;
+        bm.objects[i].end_time = want_end;
+        scaled += 1;
+    }
+    (slowed, scaled)
+}
+
 /// 同じ所に重なりがちなスライダーや、延々と途切れず続くスライダーの一部を円にして読みやすくする。
 /// ところどころの 2〜4 連続のスライダーはそのまま残す。
 fn calm_sliders(bm: &mut Beatmap) {
@@ -462,6 +577,17 @@ fn calm_sliders(bm: &mut Beatmap) {
             }
         }
         i = end + 1;
+    }
+    // 4. スライダー終了直後に 3 連打以上が来るものは、スライダーを円に直して入りやすくする
+    for i in 0..bm.objects.len().saturating_sub(3) {
+        if bm.objects[i].kind != Kind::Slider {
+            continue;
+        }
+        let beat = bm.red_at(bm.objects[i + 1].time as f64).beat_length;
+        let gap = (bm.objects[i + 1].time - bm.objects[i].end()) as f64 / beat;
+        if gap <= SLIDER_TO_BURST_BEATS && runs_on(bm, i + 1) && runs_on(bm, i + 2) {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+        }
     }
 }
 
@@ -562,6 +688,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Be
         calm_kicksliders(&mut base);
     }
     let mut bm = thin(&base, ref_stars, p, f);
+    calm_extreme_sliders(&mut bm);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, ref_stars, p);
@@ -606,6 +733,7 @@ pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features, cle
         calm_kicksliders(&mut base);
     }
     let mut bm = thin(&base, stars, p, f);
+    calm_extreme_sliders(&mut bm);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, stars, p);
@@ -876,5 +1004,72 @@ mod tests {
         assert!((size(Some(1.8)) - size(None) * WIDE).abs() < 0.1, "{} {}", size(None), size(Some(1.8)));
         // まわりのほうが小さくても縮めない
         assert!((size(Some(0.5)) - size(None)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calms_extreme_sliders_and_slider_to_burst() {
+        let timing = vec![
+            TimingPoint::red(0.0, 357.14, 4),
+            TimingPoint {
+                time: 1000.0,
+                beat_length: -100.0 / 3.5, // 3.5x SV -> ~2156 px/s
+                meter: 4,
+                sample_set: 2,
+                volume: 60,
+                uninherited: false,
+                kiai: false,
+            },
+        ];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.6, od: 9.1, slider_multiplier: 2.2, ..Default::default() };
+        // 超高速＋画面外のスライダー
+        bm.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(540, 200)],
+            slides: 1,
+            length: 590.0,
+            end_time: 1274,
+            ..HitObject::circle(1000, -50, 200)
+        });
+        // 8秒超えの超スローロングスライダー
+        bm.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(400, 150)],
+            slides: 1,
+            length: 620.0,
+            end_time: 10_480,
+            ..HitObject::circle(2000, 100, 150)
+        });
+        // スライダー直後に3連打
+        bm.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(250, 200)],
+            slides: 1,
+            length: 100.0,
+            end_time: 12_178,
+            ..HitObject::circle(12_000, 150, 200)
+        });
+        for k in 0..3 {
+            bm.objects.push(HitObject::circle(12_267 + k * 89, 260 + k * 20, 200));
+        }
+
+        let (slowed, scaled) = calm_extreme_sliders(&mut bm);
+        assert_eq!((slowed, scaled), (1, 1));
+        assert_eq!(bm.objects[0].kind, Kind::Slider);
+        let dur0 = (bm.objects[0].end_time - bm.objects[0].time) as f64;
+        assert!(bm.objects[0].length * 1000.0 / dur0 <= MAX_SLIDER_PX_S + 20.0);
+        assert!(
+            (bm.objects[0].time as f64 + bm.slider_duration(&bm.objects[0]) - bm.objects[0].end_time as f64)
+                .abs()
+                <= 3.0
+        );
+        assert!(bm.objects[0].x >= 0);
+        assert_eq!(bm.objects[1].kind, Kind::Circle);
+
+        calm_sliders(&mut bm);
+        assert_eq!(bm.objects[2].kind, Kind::Circle);
     }
 }

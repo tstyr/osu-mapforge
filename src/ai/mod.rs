@@ -1,7 +1,7 @@
 //! C: 公開AIモデル Mapperatorinator V32 (MIT) で譜面を作る。
 
 pub mod decode;
-mod flow;
+pub mod flow;
 pub mod gpu;
 mod mania;
 pub mod mel;
