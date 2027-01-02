@@ -86,8 +86,8 @@ pub struct Known {
     song: Weak<Features>,
     /// 拍の区間 (始まり, 1拍)
     beats: Vec<(f64, f64)>,
-    /// 遊び方と長押しの率
-    game: (Mode, Option<f64>),
+    /// 遊び方と長押しの率とすっきり設定
+    game: (Mode, Option<f64>, bool),
     pairs: Vec<(f64, f64)>,
 }
 
@@ -100,7 +100,7 @@ impl Known {
     fn of(&mut self, song: &Song, opt: &Options) -> &mut Self {
         let now = Arc::downgrade(&song.features);
         let beats: Vec<_> = song.tempo.segments.iter().map(|s| (s.time, s.beat_length)).collect();
-        let game = (opt.mode, opt.slider);
+        let game = (opt.mode, opt.slider, opt.clean && opt.mode == Mode::Std);
         if !self.song.ptr_eq(&now) || self.beats != beats || self.game != game {
             *self = Self { song: now, beats, game, pairs: vec![] };
         }
@@ -324,7 +324,7 @@ pub fn make_map_knowing(
     if let Job::Part { start, end, ask, jump } = job {
         let mut made = run(ask, opt.seed, Some((start, end)), "AIで作り直し中")?.0;
         if opt.mode == Mode::Std {
-            made.beatmap = flow::match_to(&made.beatmap, stars, jump, &song.features);
+            made.beatmap = flow::match_to(&made.beatmap, stars, jump, &song.features, opt.clean);
         }
         return Ok(made);
     }
@@ -580,7 +580,7 @@ fn finish_map(
     let mut got = raw;
     let eased = match opt.mode {
         _ if range.is_some() => None,
-        Mode::Std => Some(flow::smooth(&bm, stars, &song.features)?),
+        Mode::Std => Some(flow::smooth(&bm, stars, &song.features, opt.clean)?),
         Mode::Catch => crate::catch::ease(&bm, stars)?,
         _ => crate::mania::ease(&bm, stars, &song.features)?,
     };

@@ -540,6 +540,8 @@ struct MakeForm {
     holds: Option<f64>,
     #[serde(default)]
     careful: bool,
+    #[serde(default)]
+    clean: bool,
     /// いまある譜面を、新しいものと入れ替える
     #[serde(default)]
     replace: bool,
@@ -647,6 +649,7 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
         seed: fastrand::u64(..1 << 40),
         density: within(q.density.unwrap_or(1.0), 0.5, 1.6, "ノーツの量")?,
         careful: q.careful,
+        clean: q.clean,
         ..Default::default()
     };
     let sets = q.sets.into_iter().map(|s| (s.mode, s.stars)).collect();
@@ -668,7 +671,10 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
             if batch[0].0.engine == Engine::Ai {
                 while batch.len() < ai::model::MAX_BATCH
                     && iter.peek().is_some_and(|(o, _)| {
-                        o.engine == Engine::Ai && o.mode == batch[0].0.mode && o.slider == batch[0].0.slider
+                        o.engine == Engine::Ai
+                            && o.mode == batch[0].0.mode
+                            && o.slider == batch[0].0.slider
+                            && o.clean == batch[0].0.clean
                     })
                 {
                     batch.push(iter.next().unwrap());

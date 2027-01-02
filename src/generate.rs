@@ -189,6 +189,8 @@ pub struct Options {
     pub mode: Mode,
     /// AI: ★が狙いから外れたら、近いものができるまで何回か作り直す
     pub careful: bool,
+    /// AI（osu!）: ジャンプ主体・すっきり寄りの配置に整える（短連打や短いスライダーを抑える）
+    pub clean: bool,
 }
 
 impl Default for Options {
@@ -201,6 +203,7 @@ impl Default for Options {
             slider: None,
             mode: Mode::Std,
             careful: false,
+            clean: false,
         }
     }
 }

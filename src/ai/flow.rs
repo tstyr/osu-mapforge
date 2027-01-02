@@ -30,10 +30,64 @@ const BIG_FROM: f64 = 1.8;
 const BIG_STOP: f64 = 2.6;
 /// 1つのまとまりを余分に動かしてよい距離の上限（直径が1）
 const MAX_PUSH: f64 = 0.45;
+/// 「ジャンプ主体・すっきり」向けの設定。好みの5曲（44譜面）の中央値付近に合わせる
+const CLEAN_BURSTS: [f64; 5] = [3.0, 6.0, 9.0, 13.0, 20.0];
+const CLEAN_JUMPS: [f64; 5] = [1.0, 1.35, 2.15, 2.65, 3.0];
+const CLEAN_STREAM_STEP: [f64; 5] = [0.18, 0.22, 0.28, 0.34, 0.42];
+const CLEAN_SHORT: usize = 9;
+const CLEAN_WIDE: f64 = 1.45;
+const CLEAN_BIG_FROM: f64 = 2.2;
+const CLEAN_BIG_STOP: f64 = 3.2;
+const CLEAN_MAX_PUSH: f64 = 0.65;
+/// すっきり設定で、直後が詰まった 1/4 拍以下のスライダーを円に直す長さの上限（拍）
+const KICK_SLIDER_BEATS: f64 = 0.28;
 /// スライダーの終わりから 1/4 拍前後で次に来るノーツが離れすぎているときの上限（直径が1）
 const MAX_FAST_TAIL: f64 = 1.15;
 /// これ以下（拍）の極端に短いスライダーは、すぐ離す必要があり遊びにくいので円にする
 const MIN_SLIDER_BEATS: f64 = 0.18;
+
+#[derive(Clone, Copy)]
+struct Profile {
+    bursts: &'static [f64; 5],
+    jumps: &'static [f64; 5],
+    stream_step: &'static [f64; 5],
+    short: usize,
+    wide: f64,
+    big_from: f64,
+    big_stop: f64,
+    max_push: f64,
+    clean: bool,
+}
+
+impl Profile {
+    const STANDARD: Self = Self {
+        bursts: &BURSTS,
+        jumps: &JUMPS,
+        stream_step: &STREAM_STEP,
+        short: SHORT,
+        wide: WIDE,
+        big_from: BIG_FROM,
+        big_stop: BIG_STOP,
+        max_push: MAX_PUSH,
+        clean: false,
+    };
+
+    const CLEAN: Self = Self {
+        bursts: &CLEAN_BURSTS,
+        jumps: &CLEAN_JUMPS,
+        stream_step: &CLEAN_STREAM_STEP,
+        short: CLEAN_SHORT,
+        wide: CLEAN_WIDE,
+        big_from: CLEAN_BIG_FROM,
+        big_stop: CLEAN_BIG_STOP,
+        max_push: CLEAN_MAX_PUSH,
+        clean: true,
+    };
+
+    fn of(clean: bool) -> Self {
+        if clean { Self::CLEAN } else { Self::STANDARD }
+    }
+}
 /// 短いスライダー同士が近いタイミングで重なるとき（頭どうしがこれ未満、直径が1）は、
 /// 片方を円にして読みやすくする。
 const SLIDER_OVERLAP: f64 = 0.5;
@@ -89,7 +143,8 @@ fn bursts(bm: &Beatmap) -> Vec<(usize, usize)> {
 }
 
 /// 短い連打を、弱い音から 1/2 拍に直す。
-fn thin(bm: &Beatmap, stars: f64, per_minute: f64, f: &Features) -> Beatmap {
+fn thin(bm: &Beatmap, stars: f64, p: Profile, f: &Features) -> Beatmap {
+    let per_minute = interp(stars, &STARS, p.bursts);
     let all = bursts(bm);
     let o = &bm.objects;
     let (Some(first), Some(last)) = (o.first(), o.last()) else { return bm.clone() };
@@ -111,15 +166,16 @@ fn thin(bm: &Beatmap, stars: f64, per_minute: f64, f: &Features) -> Beatmap {
     let mut weak = vec![];
     for (k, &(a, b)) in all.iter().enumerate() {
         let gone: Vec<usize> = (a..=b).filter(|i| between(*i)).collect();
-        if b - a + 1 > SHORT || gone.is_empty() || between(b) && o[b].kind != Kind::Circle {
+        if b - a + 1 > p.short || gone.is_empty() || between(b) && o[b].kind != Kind::Circle {
             continue;
         }
         let beat = bm.red_at(o[a].time as f64).beat_length;
-        let near = |g: f64| g / beat < 1.1;
+        let near = |g: f64| g / beat < if p.clean { 2.0 } else { 1.1 };
         let before = k > 0 && near((o[a].time - o[all[k - 1].1].time) as f64);
         let after = all.get(k + 1).is_some_and(|n| near((o[n.0].time - o[b].time) as f64));
         // 立て続けの連打は休む所がないので、先に減らす
-        let crowd = 1.0 + 0.5 * (before as u8 + after as u8) as f64;
+        let weight = if p.clean { 1.0 } else { 0.5 };
+        let crowd = 1.0 + weight * (before as u8 + after as u8) as f64;
         weak.push((gone.iter().map(|i| power(o[*i].time)).fold(0.0, f64::max) / crowd, k));
     }
     weak.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -129,7 +185,7 @@ fn thin(bm: &Beatmap, stars: f64, per_minute: f64, f: &Features) -> Beatmap {
     }
 
     let size = 2.0 * radius(bm);
-    let jump = interp(stars, &STARS, &JUMPS) * size;
+    let jump = interp(stars, &STARS, p.jumps) * size;
     let mut out: Vec<HitObject> = vec![];
     let mut combo = false;
     for (i, was) in o.iter().enumerate() {
@@ -251,12 +307,12 @@ fn cap_fast_tail_jumps(bm: &mut Beatmap) {
 
 /// 連打（1/4 拍・3連以上）の中で、左右に大きく折り返すジグザグや、★に対して広すぎる間隔をなめらかにする。
 /// ★6.2 以上では元の広い連打をそのまま残す。
-fn smooth_streams(bm: &mut Beatmap, stars: f64) {
-    if stars >= 6.2 {
+fn smooth_streams(bm: &mut Beatmap, stars: f64, p: Profile) {
+    if !p.clean && stars >= 6.2 {
         return;
     }
     let size = 2.0 * radius(bm);
-    let max_step = interp(stars, &STARS, &STREAM_STEP) * size;
+    let max_step = interp(stars, &STARS, p.stream_step) * size;
     let all = bursts(bm);
     for (a, b) in all {
         if b - a + 1 < 3 {
@@ -312,6 +368,19 @@ fn to_circle(o: &HitObject) -> HitObject {
         sample: o.edge_samples.first().copied().unwrap_or(o.sample),
         volume: o.volume,
         ..HitObject::circle(o.time, o.x, o.y)
+    }
+}
+
+/// 直後が詰まっている（1/4 拍以下の隙間）短いスライダーを円に直し、1/2 拍のすっきりした流れにする。
+fn calm_kicksliders(bm: &mut Beatmap) {
+    for i in 0..bm.objects.len().saturating_sub(1) {
+        if !tight_after_slider(bm, i) {
+            continue;
+        }
+        let beat = bm.red_at(bm.objects[i].time as f64).beat_length;
+        if (bm.objects[i].end() - bm.objects[i].time) as f64 <= KICK_SLIDER_BEATS * beat {
+            bm.objects[i] = to_circle(&bm.objects[i]);
+        }
     }
 }
 
@@ -442,7 +511,7 @@ fn groups(bm: &Beatmap) -> Vec<Group> {
 
 /// まとまりどうしの間を share 倍にする。大きな流れと、すでに大きいジャンプは保ち、
 /// 小さすぎる所を中心にバランスよく整える。
-fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
+fn spread(bm: &Beatmap, groups: &[Group], share: f64, p: Profile) -> Beatmap {
     let size = 2.0 * radius(bm);
     let mut objects = bm.objects.clone();
     for g in groups {
@@ -458,13 +527,13 @@ fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
         let far_d = off.0.hypot(off.1) / size.max(1.0);
         // 広げるときだけ、すでに大きい所は抑える。狭めるときは全体に同じだけ効かせる。
         let amount = if share > 1.0 {
-            let keep = ((BIG_STOP - far_d) / (BIG_STOP - BIG_FROM)).clamp(0.0, 1.0);
+            let keep = ((p.big_stop - far_d) / (p.big_stop - p.big_from)).clamp(0.0, 1.0);
             1.0 + (share - 1.0) * keep
         } else {
             share
         };
         let push = (amount - 1.0) * far_d;
-        let scale = if push.abs() > MAX_PUSH { MAX_PUSH / push.abs() } else { 1.0 };
+        let scale = if push.abs() > p.max_push { p.max_push / push.abs() } else { 1.0 };
         let by = |d: f64, lo: f64, hi: f64| ((amount - 1.0) * d * scale).round().clamp(lo, hi) as i32;
         let (dx, dy) = (by(off.0, g.low.0, g.high.0), by(off.1, g.low.1, g.high.1));
         for o in &mut objects[g.notes.clone()] {
@@ -476,29 +545,34 @@ fn spread(bm: &Beatmap, groups: &[Group], share: f64) -> Beatmap {
 }
 
 /// 幅の倍率をどこからどこまで試すか
-fn limits(bm: &Beatmap, stars: f64) -> (f64, f64) {
+fn limits(bm: &Beatmap, stars: f64, p: Profile) -> (f64, f64) {
     let Some(now) = jump(bm) else { return (0.9, 1.15) };
-    let human = interp(stars, &STARS, &JUMPS) / now.max(0.01);
+    let human = interp(stars, &STARS, p.jumps) / now.max(0.01);
     let low = (SMALL * human).clamp(NARROW, 1.0);
-    (low, (LARGE * human).clamp(1.0, WIDE))
+    (low, (LARGE * human).clamp(1.0, p.wide))
 }
 
 /// 打ちやすく整え、★を狙いに近づける。整えた譜面とその★を返す。
-pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> {
+pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Beatmap, f64)> {
+    let p = Profile::of(clean);
     // 元の★が目標より低いとき、目標に合わせて連打やジャンプを過大に残さない
     let ref_stars = check::stars(bm)?.min(stars);
-    let mut bm = thin(bm, ref_stars, interp(ref_stars, &STARS, &BURSTS), f);
+    let mut base = bm.clone();
+    if p.clean {
+        calm_kicksliders(&mut base);
+    }
+    let mut bm = thin(&base, ref_stars, p, f);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
-    smooth_streams(&mut bm, ref_stars);
+    smooth_streams(&mut bm, ref_stars, p);
     let groups = groups(&bm);
-    let (mut low, mut high) = limits(&bm, ref_stars);
+    let (mut low, mut high) = limits(&bm, ref_stars, p);
     // 元のジャンプが同じ★の人の譜面より大きすぎるときは、狙いに届かなくても少し抑える
     if let Some(now) = jump(&bm) {
-        let human = interp(ref_stars, &STARS, &JUMPS);
+        let human = interp(ref_stars, &STARS, p.jumps);
         if now > 1.15 * human {
             let pull = (1.05 * human / now).clamp(NARROW, 1.0);
-            let calmed = spread(&bm, &groups, pull);
+            let calmed = spread(&bm, &groups, pull, p);
             let got = check::stars(&calmed)?;
             return Ok((calmed, got));
         }
@@ -507,7 +581,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
     // 端まで動かしても届かないことがあるので、先に両端を確かめる
     for share in [low, high].into_iter().map(Some).chain([None; 6]) {
         let (share, end) = share.map_or(((low + high) / 2.0, false), |s| (s, true));
-        let now = spread(&bm, &groups, share);
+        let now = spread(&bm, &groups, share, p);
         let got = check::stars(&now)?;
         let miss = (got - stars).abs();
         if best.as_ref().is_none_or(|b| miss < (b.1 - stars).abs()) {
@@ -525,13 +599,18 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
 
 /// 一部だけ作り直したものを、まわりの譜面に合わせて整える。jump はまわりのジャンプの大きさ。
 /// 短い範囲の★は当てにならないので、★ではなく幅をそろえる。
-pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
-    let mut bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features, clean: bool) -> Beatmap {
+    let p = Profile::of(clean);
+    let mut base = bm.clone();
+    if p.clean {
+        calm_kicksliders(&mut base);
+    }
+    let mut bm = thin(&base, stars, p, f);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
-    smooth_streams(&mut bm, stars);
+    smooth_streams(&mut bm, stars, p);
     match (around, jump(&bm)) {
-        (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
+        (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, p.wide), p),
         _ => bm,
     }
 }
@@ -570,7 +649,7 @@ mod tests {
     fn fewer_bursts_and_wider_jumps() {
         let (old, f) = (busy(1.2), sound());
         let stars = 4.6;
-        let (new, got) = smooth(&old, stars, &f).unwrap();
+        let (new, got) = smooth(&old, stars, &f, false).unwrap();
         assert_eq!(got, check::stars(&new).unwrap());
         let minutes = (old.objects.last().unwrap().time - old.objects[0].time) as f64 / 60_000.0;
         assert!(bursts(&old).len() as f64 / minutes > 70.0);
@@ -592,7 +671,7 @@ mod tests {
         // 1/2 拍後に同じ所へ重ねる
         let k = old.objects.iter().rposition(|o| o.time % BEAT as i32 == 200).unwrap();
         (old.objects[k].x, old.objects[k].y) = (old.objects[k - 1].x, old.objects[k - 1].y);
-        let new = spread(&old, &groups(&old), 1.5);
+        let new = spread(&old, &groups(&old), 1.5, Profile::STANDARD);
         for i in 1..old.objects.len() {
             let gap = |b: &Beatmap| far(head(&b.objects[i - 1]), head(&b.objects[i]));
             if gap(&old) < 6.0 {
@@ -672,7 +751,7 @@ mod tests {
         let swing = |b: &Beatmap| b.objects.iter().map(|o| (o.x - 258).abs()).max().unwrap();
         let before_step = max_step(&bm);
         assert!(before_step > 0.55 && swing(&bm) == 32);
-        smooth_streams(&mut bm, 5.5);
+        smooth_streams(&mut bm, 5.5, Profile::STANDARD);
         assert!(max_step(&bm) <= 0.42, "{}", max_step(&bm));
         assert!(swing(&bm) < 16, "zigzag should soften: {}", swing(&bm));
         // 時刻は一切変えない
@@ -759,9 +838,40 @@ mod tests {
     }
 
     #[test]
+    fn clean_profile_calms_kicksliders_and_trims_more_bursts() {
+        let timing = vec![TimingPoint::red(0.0, 400.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.2, od: 8.5, slider_multiplier: 1.8, ..Default::default() };
+        let slider = |t: i32, x: i32, y: i32, len: i32| HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(x + 40, y)],
+            slides: 1,
+            length: 40.0,
+            end_time: t + len,
+            ..HitObject::circle(t, x, y)
+        };
+        // 詰まった 0.25 拍スライダー -> 円に変わる
+        bm.objects.push(slider(1000, 120, 180, 100));
+        bm.objects.push(HitObject::circle(1200, 220, 180));
+        // 後ろに余裕のある 0.25 拍スライダー -> スライダーのまま残る
+        bm.objects.push(slider(1600, 120, 240, 100));
+        bm.objects.push(HitObject::circle(2000, 220, 240));
+        calm_kicksliders(&mut bm);
+        assert_eq!(bm.objects[0].kind, Kind::Circle);
+        assert_eq!(bm.objects[2].kind, Kind::Slider);
+
+        let (old, f) = (busy(1.2), sound());
+        let (std_map, _) = smooth(&old, 4.6, &f, false).unwrap();
+        let (clean_map, _) = smooth(&old, 4.6, &f, true).unwrap();
+        assert!(bursts(&clean_map).len() < bursts(&std_map).len());
+        assert!(jump(&clean_map).unwrap() >= jump(&std_map).unwrap());
+    }
+
+    #[test]
     fn part_takes_the_size_around_it() {
         let (old, f) = (busy(1.2), sound());
-        let size = |around| jump(&match_to(&old, 4.6, around, &f)).unwrap();
+        let size = |around| jump(&match_to(&old, 4.6, around, &f, false)).unwrap();
         // 広げ幅の上限 (WIDE) を超えて引き伸ばさない
         assert!((size(Some(1.8)) - size(None) * WIDE).abs() < 0.1, "{} {}", size(None), size(Some(1.8)));
         // まわりのほうが小さくても縮めない

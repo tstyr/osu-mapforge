@@ -79,6 +79,7 @@ function sync() {
   $("aiSize").textContent = `最初の1回だけ、${need.map((r) => r === "osu" ? "osu!" : r).join("、")} 用に約 ${(0.9 * need.length).toFixed(1)}GB のダウンロードが必要です。`;
   $("aiSetup").hidden = eng !== "ai" || !need.length;
   $("carefulRow").hidden = eng !== "ai";
+  $("cleanRow").hidden = eng !== "ai" || !std;
   // 1つもAIで作れないなら、先にAIを入れてもらう
   document.querySelector(".actions").hidden = eng === "ai" && want.length > 0 && (need.includes("osu") || byRule.length === want.length);
   $("densityRow").hidden = eng === "ai"; // AIは量の指示を受け付けない
@@ -549,7 +550,7 @@ const setBackground = (f) => during("背景を入れています", async () => {
 $("backClear").onclick = () => during("背景を外しています", async () => { await api(`/api/song/${song.id}/background`, { method: "DELETE" }); setBack(false); });
 const make = (replace) => long(async () => {
   const holds = +$("holds").value;
-  const q = { sets, holds: holds < 0 ? null : holds / 100, engine: checked("engine"), style: $("style").value, density: +$("density").value, careful: $("careful").checked, replace };
+  const q = { sets, holds: holds < 0 ? null : holds / 100, engine: checked("engine"), style: $("style").value, density: +$("density").value, careful: $("careful").checked, clean: $("clean").checked, replace };
   let v;
   // 失敗しても、途中までできた譜面は残っている
   try { v = await wait(await post(`/api/song/${song.id}/make`, q)); } catch (e) { setAll(await api(`/api/song/${song.id}`)); throw e; }

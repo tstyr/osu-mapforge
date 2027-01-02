@@ -154,6 +154,9 @@ struct Make {
     /// AI: ★が狙いに近くなるまで作り直す
     #[arg(long)]
     careful: bool,
+    /// AI（osu!）: ジャンプ主体・すっきり寄りの配置に整える（短連打や短いスライダーを抑える）
+    #[arg(long)]
+    clean: bool,
     /// 出力先のフォルダか .osz の名前
     #[arg(long, default_value = "out")]
     out: PathBuf,
@@ -214,8 +217,15 @@ fn make(a: Make) -> Result<()> {
             println!("手本がまだ無いので、配置はルールで作ります（mapforge learn で手本を作れます）");
         }
     }
-    let first =
-        Options { engine, style, seed: a.seed, density: a.density, careful: a.careful, ..Default::default() };
+    let first = Options {
+        engine,
+        style,
+        seed: a.seed,
+        density: a.density,
+        careful: a.careful,
+        clean: a.clean,
+        ..Default::default()
+    };
     let todo = plan(&first, sets, a.holds, ai::setup::ready);
     let mut maker = Maker::new(a.on.device(), Arc::default());
     let mut made = vec![];
@@ -232,7 +242,10 @@ fn make(a: Make) -> Result<()> {
         if batch[0].0.engine == Engine::Ai {
             while batch.len() < ai::model::MAX_BATCH
                 && iter.peek().is_some_and(|(o, _)| {
-                    o.engine == Engine::Ai && o.mode == batch[0].0.mode && o.slider == batch[0].0.slider
+                    o.engine == Engine::Ai
+                        && o.mode == batch[0].0.mode
+                        && o.slider == batch[0].0.slider
+                        && o.clean == batch[0].0.clean
                 })
             {
                 batch.push(iter.next().unwrap());

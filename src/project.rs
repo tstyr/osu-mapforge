@@ -163,6 +163,7 @@ pub fn plan(
                 // AIは量の指示を受け付けないので、代わりにルールで作るときも標準にする
                 density: if ai && by_rule { 1.0 } else { first.density },
                 careful: first.careful,
+                clean: first.clean,
             };
             out.push((opt, x));
         }
