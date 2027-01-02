@@ -374,9 +374,9 @@ pub fn make_map_knowing(
     repair_loud_gaps(model, song, audio, made, opt, known, log)
 }
 
-/// 曲が鳴り続けているのに AI が途中で 3.7 秒以上の空白（休憩）を作ってしまった区間 (ms) を探す。
-fn loud_gaps(bm: &Beatmap, song: &Song) -> Vec<(i32, i32)> {
-    const MIN_GAP_MS: i32 = 3700;
+/// 曲が鳴り続けているのに AI が途中で 3.2 秒以上の空白（休憩）を作ってしまった区間 (ms) を探す。
+pub(crate) fn loud_gaps(bm: &Beatmap, song: &Song) -> Vec<(i32, i32)> {
+    const MIN_GAP_MS: i32 = 3200;
     const EDGE_PAD_MS: i32 = 350;
     let raw = &song.features.loud;
     if raw.is_empty() {
@@ -401,12 +401,60 @@ fn loud_gaps(bm: &Beatmap, song: &Song) -> Vec<(i32, i32)> {
             }
             let med = crate::math::quantile(&blocks[i0..i1], 0.5);
             let low = crate::math::quantile(&blocks[i0..i1], 0.1);
-            (med >= p90 - 6.0 && low >= p90 - 11.0).then_some((a, b))
+            (med >= p90 - 9.0 && low >= p90 - 14.0).then_some((a, b))
         })
         .collect()
 }
 
+fn gap_remains(bm: &Beatmap, song: &Song, a: i32, b: i32) -> bool {
+    loud_gaps(bm, song).into_iter().any(|(ga, gb)| ga < b && gb > a)
+}
+
+/// 曲が鳴っている途中の不自然な空白を、AI なし・ルールベース生成で自然に埋め直す（埋めた区間を返す）。
+pub(crate) fn fill_loud_gaps_with_rules(song: &Song, made: &mut Made, opt: &Options) -> Vec<(i32, i32)> {
+    let gaps = loud_gaps(&made.beatmap, song);
+    if gaps.is_empty() {
+        return vec![];
+    }
+    let rule_opt = Options { engine: crate::generate::Engine::Rule, ..opt.clone() };
+    let Ok(mut rule_made) = crate::generate::make_map(song, made.target, &rule_opt, &|_| {}) else {
+        return vec![];
+    };
+    if opt.mode == Mode::Std {
+        rule_made.beatmap =
+            flow::match_to(&rule_made.beatmap, made.target, jump(&made.beatmap), &song.features, opt.clean);
+    }
+    let mut filled = Vec::new();
+    for (a, b) in gaps {
+        let (start, end) = (a + 1, b - 1);
+        if end - start < 500 {
+            continue;
+        }
+        let has_rule = rule_made.beatmap.objects.iter().any(|o| o.time >= start && o.end() <= end);
+        if !has_rule {
+            continue;
+        }
+        if let Ok(spliced) = crate::generate::splice(song, made, &rule_made, start, end)
+            && !gap_remains(&spliced.beatmap, song, a, b)
+        {
+            *made = spliced;
+            filled.push((a, b));
+        }
+    }
+    if !filled.is_empty() && opt.mode == Mode::Std {
+        let changed = flow::calm_weird_sliders(&mut made.beatmap)
+            + flow::calm_sudden_fast_moves(&mut made.beatmap, made.stars);
+        if changed > 0
+            && let Ok(st) = check::stars(&made.beatmap)
+        {
+            made.stars = st;
+        }
+    }
+    filled
+}
+
 /// 音量の大きい所で不自然な長い空白ができたら、その区間だけ別の乱数で埋め直す。
+/// AI が複数回試しても埋まらない場合はルール生成で補い、無音ではない空白を残さない。
 fn repair_loud_gaps(
     model: &mut Model,
     song: &Song,
@@ -421,7 +469,8 @@ fn repair_loud_gaps(
         return Ok(made);
     }
     let stop = model.stop.clone();
-    for (idx, (a, b)) in gaps.into_iter().take(3).enumerate() {
+    let mut changed = false;
+    for (idx, (a, b)) in gaps.into_iter().take(4).enumerate() {
         if stop.load(Relaxed) {
             break;
         }
@@ -434,17 +483,64 @@ fn repair_loud_gaps(
             a as f64 / 1000.0,
             b as f64 / 1000.0
         ));
-        let retry_opt = Options { seed: opt.seed.wrapping_add(10_000 + idx as u64), ..opt.clone() };
-        let job = Job::Part { start, end, ask: made.ask, jump: jump(&made.beatmap) };
-        let Ok(part) = make_map_knowing(model, song, audio, made.target, &retry_opt, job, known, log) else {
+        let mut best: Option<Made> = None;
+        let mut best_max_gap = b - a;
+        for trial_k in 0..3u64 {
             if stop.load(Relaxed) {
-                bail!("中止しました");
+                break;
             }
-            continue;
-        };
-        let has_notes = part.beatmap.objects.iter().any(|o| o.time >= start && o.end() <= end);
-        if has_notes && let Ok(spliced) = crate::generate::splice(song, &made, &part, start, end) {
+            let retry_opt = Options {
+                seed: opt.seed.wrapping_add(10_000 + trial_k * 10_000 + idx as u64),
+                ..opt.clone()
+            };
+            let ask = (made.ask + 0.5 * trial_k as f64).min(MAX_ASK);
+            let job = Job::Part { start, end, ask, jump: jump(&made.beatmap) };
+            let Ok(part) = make_map_knowing(model, song, audio, made.target, &retry_opt, job, known, log)
+            else {
+                if stop.load(Relaxed) {
+                    bail!("中止しました");
+                }
+                continue;
+            };
+            let has_notes = part.beatmap.objects.iter().any(|o| o.time >= start && o.end() <= end);
+            if !has_notes {
+                continue;
+            }
+            let Ok(spliced) = crate::generate::splice(song, &made, &part, start, end) else {
+                continue;
+            };
+            if !gap_remains(&spliced.beatmap, song, a, b) {
+                best = Some(spliced);
+                break;
+            }
+            let sub_max = spliced
+                .beatmap
+                .objects
+                .windows(2)
+                .filter(|w| w[0].end() < b && w[1].time > a)
+                .map(|w| w[1].time - w[0].end())
+                .max()
+                .unwrap_or(b - a);
+            if sub_max < best_max_gap {
+                best_max_gap = sub_max;
+                best = Some(spliced);
+            }
+        }
+        if let Some(spliced) = best {
             made = spliced;
+            changed = true;
+        }
+    }
+    if !stop.load(Relaxed) && !fill_loud_gaps_with_rules(song, &mut made, opt).is_empty() {
+        changed = true;
+    }
+    if changed && opt.mode == Mode::Std {
+        let fixed = flow::calm_weird_sliders(&mut made.beatmap)
+            + flow::calm_sudden_fast_moves(&mut made.beatmap, made.stars);
+        if fixed > 0
+            && let Ok(st) = check::stars(&made.beatmap)
+        {
+            made.stars = st;
         }
     }
     Ok(made)
@@ -983,6 +1079,11 @@ mod tests {
         ];
         let bm = Beatmap { timing, objects, ..Default::default() };
         assert_eq!(loud_gaps(&bm, &s), [(3_000, 9_000)]);
+
+        let opt = Options { mode: Mode::Std, ..Default::default() };
+        let mut made = Made { beatmap: bm, stars: 4.5, target: 4.5, issues: vec![], borrowed: 0.0, ask: 4.5 };
+        assert_eq!(fill_loud_gaps_with_rules(&s, &mut made, &opt), vec![(3_000, 9_000)]);
+        assert!(loud_gaps(&made.beatmap, &s).is_empty());
     }
 
     #[test]

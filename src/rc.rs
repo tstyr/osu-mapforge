@@ -452,6 +452,27 @@ pub fn check_map_with_stars(bm: &Beatmap, audio_ms: f64, stars: Option<f64>) -> 
     out
 }
 
+pub fn push_loud_gap_findings(bm: &Beatmap, song: &crate::generate::Song, findings: &mut Vec<Finding>) {
+    let gaps = crate::ai::loud_gaps(bm, song);
+    if !gaps.is_empty() {
+        let samples: Vec<String> = gaps
+            .iter()
+            .take(3)
+            .map(|(a, b)| format!("{:.1}〜{:.1}秒", *a as f64 / 1000.0, *b as f64 / 1000.0))
+            .collect();
+        findings.push(finding(
+            "loud_gap",
+            Severity::Warn,
+            format!(
+                "曲が鳴っているのにノーツがない不自然な空白が {} 件あります（{}）",
+                gaps.len(),
+                samples.join(", ")
+            ),
+            true,
+        ));
+    }
+}
+
 /// セット全体と各難易度の技術チェックを行う。
 pub fn check_set(ctx: &SetContext<'_>, items: &[(u32, &str, f64, &Beatmap)]) -> Report {
     let mut set_findings = Vec::new();

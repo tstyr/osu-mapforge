@@ -1044,7 +1044,11 @@ fn build_rc_report(s: &Session) -> rc::Report {
         .zip(names.iter())
         .map(|(e, name)| (e.id, name.as_str(), e.made.stars, &e.made.beatmap))
         .collect();
-    rc::check_set(&ctx, &items)
+    let mut report = rc::check_set(&ctx, &items);
+    for (e, m) in maps.iter().zip(&mut report.maps) {
+        rc::push_loud_gap_findings(&e.made.beatmap, &p.song, &mut m.findings);
+    }
+    report
 }
 
 async fn check_song(State(app): Shared, Url(id): Url<String>) -> Reply {
@@ -1060,7 +1064,7 @@ async fn fix_song(State(app): Shared, Url(id): Url<String>, body: Option<Json<Fi
         let mut actions = Vec::new();
         {
             let mut maps = s.maps.lock().unwrap();
-            let (audio_ms, preview_ms, meta_changed) = {
+            let (audio_ms, preview_ms, song_snap, meta_changed) = {
                 let mut p = s.project.write().unwrap();
                 let audio_ms = p.song.features.duration * 1000.0;
                 let kiai = p.song.kiai.first().map(|k| (k.0 * 1000.0).round() as i32);
@@ -1080,7 +1084,7 @@ async fn fix_song(State(app): Shared, Url(id): Url<String>, body: Option<Json<Fi
                         actions.extend(fixed);
                     }
                 }
-                (audio_ms, preview_ms, meta_changed)
+                (audio_ms, preview_ms, p.song.clone(), meta_changed)
             };
             let keys: Vec<(Mode, f64, &str)> =
                 maps.iter().map(|e| (e.opt.mode, e.made.stars, e.made.beatmap.version.as_str())).collect();
@@ -1090,9 +1094,18 @@ async fn fix_song(State(app): Shared, Url(id): Url<String>, body: Option<Json<Fi
                 if target_map.is_some_and(|id| id != e.id) {
                     continue;
                 }
+                let filled = crate::ai::fill_loud_gaps_with_rules(&song_snap, &mut e.made, &e.opt);
+                if !filled.is_empty() {
+                    any_map_changed = true;
+                    let desc: Vec<String> = filled
+                        .iter()
+                        .map(|(a, b)| format!("{:.1}〜{:.1}秒", *a as f64 / 1000.0, *b as f64 / 1000.0))
+                        .collect();
+                    actions.push(format!("{name}: 不自然な空白（{}）を曲に合わせて補充", desc.join(", ")));
+                }
                 let (changed, acts) =
                     rc::fix_map_with_stars(&mut e.made.beatmap, audio_ms, preview_ms, Some(e.made.stars));
-                if changed {
+                if changed || !filled.is_empty() {
                     any_map_changed = true;
                     e.made.issues = check::problems(&e.made.beatmap, audio_ms);
                     if let Ok(st) = check::stars(&e.made.beatmap) {

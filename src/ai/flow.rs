@@ -575,21 +575,50 @@ pub fn calm_extreme_sliders(bm: &mut Beatmap) -> (usize, usize) {
     (slowed, scaled)
 }
 
+/// 短いスライダー（約1.25拍以下）は単発の円に、長いスライダーは拍刻みの円列に置き換えて長い空白を作らない。
+fn replace_slider_indices(bm: &mut Beatmap, idxs: &[usize]) {
+    if idxs.is_empty() {
+        return;
+    }
+    let mut replace = vec![false; bm.objects.len()];
+    for &i in idxs {
+        if i < replace.len() {
+            replace[i] = true;
+        }
+    }
+    let orig = std::mem::take(&mut bm.objects);
+    let mut out = Vec::with_capacity(orig.len());
+    for (i, o) in orig.iter().enumerate() {
+        if !replace[i] || o.kind != Kind::Slider {
+            out.push(o.clone());
+            continue;
+        }
+        let beat = bm.red_at(o.time as f64).beat_length;
+        if (o.end() - o.time) as f64 <= 1.25 * beat {
+            out.push(to_circle(o));
+        } else {
+            let next_t = orig.get(i + 1).map(|n| n.time);
+            out.extend(slider_to_circles(bm, o, next_t));
+        }
+    }
+    bm.objects = out;
+}
+
 /// 同じ所に重なりがちなスライダーや、延々と途切れず続くスライダーの一部を円にして読みやすくする。
 /// ところどころの 2〜4 連続のスライダーはそのまま残す。
 fn calm_sliders(bm: &mut Beatmap) {
     let size = 2.0 * radius(bm);
     // 0. 1/8 拍などの極端に短いスライダーは、すぐ離す必要があり遊びにくいので円にする
-    for i in 0..bm.objects.len() {
-        if bm.objects[i].kind != Kind::Slider {
-            continue;
-        }
-        let beat = bm.red_at(bm.objects[i].time as f64).beat_length;
-        if (bm.objects[i].end() - bm.objects[i].time) as f64 <= MIN_SLIDER_BEATS * beat {
-            bm.objects[i] = to_circle(&bm.objects[i]);
-        }
-    }
+    let short: Vec<usize> = (0..bm.objects.len())
+        .filter(|&i| {
+            bm.objects[i].kind == Kind::Slider
+                && (bm.objects[i].end() - bm.objects[i].time) as f64
+                    <= MIN_SLIDER_BEATS * bm.red_at(bm.objects[i].time as f64).beat_length
+        })
+        .collect();
+    replace_slider_indices(bm, &short);
     // 1. 近い時間で頭どうしがほぼ重なるスライダーは、後ろのほうを円にする
+    let mut overlap = Vec::new();
     for i in 0..bm.objects.len().saturating_sub(1) {
         if bm.objects[i].kind != Kind::Slider || bm.objects[i + 1].kind != Kind::Slider {
             continue;
@@ -597,10 +626,12 @@ fn calm_sliders(bm: &mut Beatmap) {
         let beat = bm.red_at(bm.objects[i + 1].time as f64).beat_length;
         let gap = (bm.objects[i + 1].time - bm.objects[i].end()) as f64 / beat;
         if gap <= 0.6 && far(head(&bm.objects[i]), head(&bm.objects[i + 1])) < SLIDER_OVERLAP * size {
-            bm.objects[i + 1] = to_circle(&bm.objects[i + 1]);
+            overlap.push(i + 1);
         }
     }
+    replace_slider_indices(bm, &overlap);
     // 2. 隙間の狭いスライダー (<= 0.35 拍) が 3 個以上続くときは、間の短いものを円にする
+    let mut tight_picks = Vec::new();
     let mut i = 0;
     while i < bm.objects.len() {
         if bm.objects[i].kind != Kind::Slider {
@@ -620,13 +651,15 @@ fn calm_sliders(bm: &mut Beatmap) {
                 let dur = |idx: usize| bm.objects[idx].end() - bm.objects[idx].time;
                 // できるだけ短いスライダーを円に替える
                 let pick = (k.saturating_sub(1)..=k).min_by_key(|&idx| dur(idx)).unwrap_or(k);
-                bm.objects[pick] = to_circle(&bm.objects[pick]);
+                tight_picks.push(pick);
                 k = pick + MAX_TIGHT_SLIDERS + 1;
             }
         }
         i = end + 1;
     }
+    replace_slider_indices(bm, &tight_picks);
     // 3. スライダーが 5 個以上ずっと続くときは、途中の短いものを円にして区切りを作る
+    let mut run_picks = Vec::new();
     let mut i = 0;
     while i < bm.objects.len() {
         if bm.objects[i].kind != Kind::Slider {
@@ -648,12 +681,13 @@ fn calm_sliders(bm: &mut Beatmap) {
                 let hi = (start + MAX_SLIDER_RUN).min(end);
                 let dur = |idx: usize| bm.objects[idx].end() - bm.objects[idx].time;
                 let pick = (lo..=hi).min_by_key(|&idx| dur(idx)).unwrap_or(hi);
-                bm.objects[pick] = to_circle(&bm.objects[pick]);
+                run_picks.push(pick);
                 start = pick + 1;
             }
         }
         i = end + 1;
     }
+    replace_slider_indices(bm, &run_picks);
     // 4. スライダー終了直後に 3 連打以上が来るものは、スライダーを円に直して入りやすくする
     calm_slider_into_burst(bm);
     // 5. スライダー終点から 1/8 拍前後（<= 0.18拍）で大きく飛ぶものは、スライダーを円に直して無理をなくす
@@ -1021,9 +1055,7 @@ pub fn tight_tail_teleport_indices(bm: &Beatmap) -> Vec<usize> {
 pub fn calm_tight_tail_sliders(bm: &mut Beatmap) -> usize {
     let idxs = tight_tail_teleport_indices(bm);
     let n = idxs.len();
-    for i in idxs {
-        bm.objects[i] = to_circle(&bm.objects[i]);
-    }
+    replace_slider_indices(bm, &idxs);
     n
 }
 
@@ -1050,9 +1082,7 @@ pub fn slider_into_burst_indices(bm: &Beatmap) -> Vec<usize> {
 pub fn calm_slider_into_burst(bm: &mut Beatmap) -> usize {
     let idxs = slider_into_burst_indices(bm);
     let n = idxs.len();
-    for i in idxs {
-        bm.objects[i] = to_circle(&bm.objects[i]);
-    }
+    replace_slider_indices(bm, &idxs);
     n
 }
 
@@ -1598,5 +1628,30 @@ mod tests {
         assert!(weird_slider_indices(&bm).is_empty());
         assert!(calm_sudden_fast_moves(&mut bm, 6.4) >= 1);
         assert!(sudden_fast_move_indices(&bm, 6.4).is_empty());
+
+        // 長い（2.4秒）スライダー直後に 3 連打が来ても、単発円にして2秒以上の空白を作らない
+        let mut long_gap = Beatmap {
+            timing: vec![TimingPoint::red(0.0, 357.14, 4)],
+            cs: 4.0,
+            ar: 9.6,
+            od: 9.1,
+            slider_multiplier: 1.8,
+            ..Default::default()
+        };
+        long_gap.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(350, 200)],
+            slides: 1,
+            length: 250.0,
+            end_time: 2_400,
+            ..HitObject::circle(0, 100, 200)
+        });
+        for k in 0..3 {
+            long_gap.objects.push(HitObject::circle(2_444 + k * 89, 250 + k * 15, 200));
+        }
+        assert_eq!(calm_slider_into_burst(&mut long_gap), 1);
+        let max_gap = long_gap.objects.windows(2).map(|w| w[1].time - w[0].end()).max().unwrap_or(0);
+        assert!(max_gap <= 500, "long slider collapse left gap={max_gap}ms");
     }
 }
