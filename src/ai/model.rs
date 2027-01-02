@@ -30,9 +30,14 @@ pub const MAX_BATCH: usize = 3;
 /// DirectML は入力の長さが途中で変わると、以後ずっと毎回準備をやり直して倍以上遅くなる。
 /// そこで長さを固定したものを段階ごとに用意し、窓に合う最小のものを使う。
 const SIZES: [(usize, usize); 4] = [(512, 640), (1024, 1280), (1536, 1792), (MAX_TOKENS, MAX_TOKENS)];
+/// バッチ推論用の段階。(512, 640) は1つ目の窓で必ずあふれるため省き、生成分の余裕を持たせる。
+const BATCH_SIZES: [(usize, usize); 4] = [(896, 1152), (1024, 1408), (1536, 1920), (MAX_TOKENS, MAX_TOKENS)];
 
+const GPU_ENCODER: &[u8] = include_bytes!("../../assets/ai/encoder_gpu.onnx");
 const GPU_STD: &[u8] = include_bytes!("../../assets/ai/decoder_gpu.onnx");
+const GPU_STD_PREFILL: &[u8] = include_bytes!("../../assets/ai/decoder_prefill.onnx");
 const GPU_FULL: &[u8] = include_bytes!("../../assets/ai/mania/decoder_gpu.onnx");
+const GPU_FULL_PREFILL: &[u8] = include_bytes!("../../assets/ai/mania/decoder_prefill.onnx");
 
 /// 各段階を使う長さと、`Model::probe` の正しい答え（CPU で計算）
 type Probes = [(usize, [f32; 10]); 3];
@@ -114,16 +119,22 @@ fn environment(gpu: bool) -> Result<ort::environment::Environment> {
     Ok(env.clone().unwrap())
 }
 
-fn ensure_gpu_graph(dir: &Path, rules: Ruleset) -> Result<&'static str> {
-    const NAME: &str = "decoder_gpu.onnx";
-    let want = if rules == Ruleset::Std { GPU_STD } else { GPU_FULL };
-    let path = dir.join(NAME);
+fn ensure_graph(dir: &Path, name: &'static str, want: &[u8]) -> Result<&'static str> {
+    let path = dir.join(name);
     if std::fs::read(&path).ok().as_deref() != Some(want) {
-        let tmp = dir.join(format!("{NAME}.tmp"));
+        let tmp = dir.join(format!("{name}.tmp"));
         std::fs::write(&tmp, want)?;
         std::fs::rename(&tmp, &path)?;
     }
-    Ok(NAME)
+    Ok(name)
+}
+
+fn ensure_gpu_graphs(dir: &Path, rules: Ruleset) -> Result<(&'static str, &'static str)> {
+    let (step, prefill) = match rules {
+        Ruleset::Std => (GPU_STD, GPU_STD_PREFILL),
+        _ => (GPU_FULL, GPU_FULL_PREFILL),
+    };
+    Ok((ensure_graph(dir, "decoder_gpu.onnx", step)?, ensure_graph(dir, "decoder_prefill.onnx", prefill)?))
 }
 
 fn session(dir: &Path, file: &str, gpu: Option<&Gpu>, fixed: &[(&str, usize)]) -> Result<Session> {
@@ -164,33 +175,76 @@ fn names(head: &str, a: &str, b: &str) -> impl Iterator<Item = String> {
     (0..LAYERS).flat_map(move |i| [format!("{head}_{a}{i}"), format!("{head}_{b}{i}")])
 }
 
-/// GPU 側の `many` で使い回す固定の入力（前置きが同じ長さのとき）。
-struct ManyFixed {
-    pos: Tensor<i64>,
-    mask: Tensor<f16>,
-    widx: Tensor<i64>,
+/// GPU で毎回テンソルを作り直さずに使い回す固定・可変バッファ
+struct GpuState {
+    _pos_m: Tensor<i64>,
+    _mask_m: Tensor<f16>,
+    _widx_m: Tensor<i64>,
+    _last_o: Tensor<i64>,
+    ids_m: Tensor<i64>,
+    last_m: Tensor<i64>,
+    tok_o: Tensor<i64>,
+    pos_o: Tensor<i64>,
+    mask_o: Tensor<f16>,
+    widx_o: Tensor<i64>,
+    logits_m: Tensor<f32>,
+    logits_o: Tensor<f32>,
+    vocab: usize,
 }
 
-impl ManyFixed {
-    fn new(batch: usize, seq: usize, cache: usize) -> Result<Self> {
-        let pos: Vec<i64> = (0..batch).flat_map(|_| 0..seq as i64).collect();
-        let mut mask = vec![NEG_MASK; batch * seq * cache];
+impl GpuState {
+    fn new(
+        many: &mut (Session, IoBinding),
+        one: &mut (Session, IoBinding),
+        batch: usize,
+        prompt: usize,
+        cache: usize,
+        vocab: usize,
+    ) -> Result<Self> {
+        let cpu_alloc = Allocator::new(&one.0, cpu()?)?;
+        let mut logits_m = Tensor::<f32>::new(&cpu_alloc, [batch, 1, vocab])?;
+        let mut logits_o = Tensor::<f32>::new(&cpu_alloc, [batch, 1, vocab])?;
+        many.1.bind_output("logits", &mut logits_m)?;
+        one.1.bind_output("logits", &mut logits_o)?;
+
+        let pos: Vec<i64> = (0..batch).flat_map(|_| 0..prompt as i64).collect();
+        let mut mask = vec![NEG_MASK; batch * prompt * cache];
         for b in 0..batch {
-            for i in 0..seq {
-                let row = &mut mask[(b * seq + i) * cache..];
-                row[..=i.min(cache - 1)].fill(ZERO_MASK);
+            for i in 0..prompt {
+                mask[(b * prompt + i) * cache..][..=i.min(cache - 1)].fill(ZERO_MASK);
             }
         }
-        let mut widx = Vec::with_capacity(batch * HEADS * seq * HEAD_DIM);
+        let mut widx = Vec::with_capacity(batch * HEADS * prompt * HEAD_DIM);
         for _ in 0..batch * HEADS {
-            for i in 0..seq {
+            for i in 0..prompt {
                 widx.extend(std::iter::repeat_n(i as i64, HEAD_DIM));
             }
         }
+        let pos_m = Tensor::from_array(([batch, prompt], pos))?;
+        let mask_m = Tensor::from_array(([batch, 1, prompt, cache], mask))?;
+        let widx_m = Tensor::from_array(([batch, HEADS, prompt, HEAD_DIM], widx))?;
+        many.1.bind_input("pos", &pos_m)?;
+        many.1.bind_input("attn_mask", &mask_m)?;
+        many.1.bind_input("write_idx", &widx_m)?;
+
+        let last_o_vec: Vec<i64> = (0..batch).flat_map(|b| [b as i64, 0]).collect();
+        let last_o = Tensor::from_array(([batch, 2], last_o_vec))?;
+        one.1.bind_input("last", &last_o)?;
+
         Ok(Self {
-            pos: Tensor::from_array(([batch, seq], pos))?,
-            mask: Tensor::from_array(([batch, 1, seq, cache], mask))?,
-            widx: Tensor::from_array(([batch, HEADS, seq, HEAD_DIM], widx))?,
+            _pos_m: pos_m,
+            _mask_m: mask_m,
+            _widx_m: widx_m,
+            _last_o: last_o,
+            ids_m: Tensor::from_array(([batch, prompt], vec![0i64; batch * prompt]))?,
+            last_m: Tensor::from_array(([batch, 2], vec![0i64; batch * 2]))?,
+            tok_o: Tensor::from_array(([batch, 1], vec![0i64; batch]))?,
+            pos_o: Tensor::from_array(([batch, 1], vec![0i64; batch]))?,
+            mask_o: Tensor::from_array(([batch, 1, 1, cache], vec![NEG_MASK; batch * cache]))?,
+            widx_o: Tensor::from_array(([batch, HEADS, 1, HEAD_DIM], vec![0i64; batch * HEADS * HEAD_DIM]))?,
+            logits_m,
+            logits_o,
+            vocab,
         })
     }
 }
@@ -204,11 +258,7 @@ struct Decoder {
     cache: usize,
     many: (Session, IoBinding),
     one: (Session, IoBinding),
-    /// `many.1` に事前バインドした固定テンソルの所有者
-    _many_fixed: Option<ManyFixed>,
-    /// 1語ずつのとき使い回すマスク（各行の書き換えを小さくする）
-    step_mask: Vec<f16>,
-    step_widx: Vec<i64>,
+    gpu_state: Option<GpuState>,
 }
 
 impl Decoder {
@@ -223,10 +273,10 @@ impl Decoder {
         let (prompt, cache) = size;
         let (many, one) = match gpu {
             Some(_) => {
-                let file = ensure_gpu_graph(dir, rules)?;
+                let (step, prefill) = ensure_gpu_graphs(dir, rules)?;
                 (
-                    session(dir, file, gpu, &[("batch", batch), ("seq", prompt), ("cache", cache)])?,
-                    session(dir, file, gpu, &[("batch", batch), ("seq", 1), ("cache", cache)])?,
+                    session(dir, prefill, gpu, &[("batch", batch), ("seq", prompt), ("cache", cache)])?,
+                    session(dir, step, gpu, &[("batch", batch), ("seq", 1), ("cache", cache)])?,
                 )
             }
             None => {
@@ -246,37 +296,24 @@ impl Decoder {
                 io.bind_input(i, v)?;
                 io.bind_output(o, v)?;
             }
-            io.bind_output_to_device("logits", &cpu()?)?;
+            if gpu.is_none() {
+                io.bind_output_to_device("logits", &cpu()?)?;
+            }
             Ok((s, io))
         };
-        let (mut many, one) = (bind(many)?, bind(one)?);
-        let many_fixed = match gpu {
-            Some(_) => {
-                let f = ManyFixed::new(batch, prompt, cache)?;
-                many.1.bind_input("pos", &f.pos)?;
-                many.1.bind_input("attn_mask", &f.mask)?;
-                many.1.bind_input("write_idx", &f.widx)?;
-                Some(f)
-            }
+        let (mut many, mut one) = (bind(many)?, bind(one)?);
+        let gpu_state = match gpu {
+            Some(_) => Some(GpuState::new(&mut many, &mut one, batch, prompt, cache, rules.vocab().size)?),
             None => None,
         };
-        Ok(Self {
-            batch,
-            prompt: gpu.map(|_| prompt),
-            cache,
-            many,
-            one,
-            _many_fixed: many_fixed,
-            step_mask: vec![NEG_MASK; batch * cache],
-            step_widx: vec![0; batch * HEADS * HEAD_DIM],
-        })
+        Ok(Self { batch, prompt: gpu.map(|_| prompt), cache, many, one, gpu_state })
     }
 
     /// 1件の start 番目から始まる ids を読ませて、次の単語の得点を返す。
     fn read(&mut self, ids: &[i64], start: usize) -> Result<Vec<f32>> {
         assert_eq!(self.batch, 1);
         if self.prompt.is_some() {
-            return Ok(self.read_gpu(&[ids], &[start])?.pop().unwrap());
+            return Ok(self.read_gpu_slice(&[ids], &[start])?.to_vec());
         }
         let single = start > 0;
         assert!(!single || ids.len() == 1);
@@ -293,68 +330,73 @@ impl Decoder {
         Ok(out["logits"].try_extract_tensor::<f32>()?.1.to_vec())
     }
 
-    /// GPU 側で `batch` 件をまとめて読む。start が全部 0 なら前置き (`many`)、全部 > 0 なら1語ずつ (`one`)。
+    /// GPU 側で `batch` 件をまとめて読み、出力バッファへの直接スライスを返す。
+    /// start が全部 0 なら前置き (`many`)、1つでも > 0 なら1語ずつ (`one`)。
     /// 終わった行は `ids = &[0], start = usize::MAX` を渡す。
-    fn read_gpu(&mut self, ids: &[&[i64]], starts: &[usize]) -> Result<Vec<Vec<f32>>> {
+    fn read_gpu_slice(&mut self, ids: &[&[i64]], starts: &[usize]) -> Result<&mut [f32]> {
         let b_n = self.batch;
         assert_eq!(ids.len(), b_n);
         assert_eq!(starts.len(), b_n);
+        let n = self.prompt.unwrap();
+        let cache = self.cache;
+        let g = self.gpu_state.as_mut().unwrap();
         let single = starts.iter().any(|&s| s > 0);
-        let logits = if !single {
-            let n = self.prompt.unwrap();
-            let mut padded = vec![0i64; b_n * n];
-            let mut last = Vec::with_capacity(b_n * 2);
-            for (b, row) in ids.iter().enumerate() {
-                let len = row.len().min(n);
-                padded[b * n..b * n + len].copy_from_slice(&row[..len]);
-                last.push(b as i64);
-                last.push(len.saturating_sub(1) as i64);
+        if !single {
+            {
+                let buf = g.ids_m.extract_tensor_mut().1;
+                buf.fill(0);
+                for (b, row) in ids.iter().enumerate() {
+                    let len = row.len().min(n);
+                    buf[b * n..b * n + len].copy_from_slice(&row[..len]);
+                }
+            }
+            {
+                let lbuf = g.last_m.extract_tensor_mut().1;
+                for (b, row) in ids.iter().enumerate() {
+                    lbuf[2 * b] = b as i64;
+                    lbuf[2 * b + 1] = row.len().min(n).saturating_sub(1) as i64;
+                }
             }
             let (s, io) = &mut self.many;
-            io.bind_input("ids", &Tensor::from_array(([b_n, n], padded))?)?;
-            io.bind_input("last", &Tensor::from_array(([b_n, 2], last))?)?;
-            let out = s.run_binding(io)?;
-            out["logits"].try_extract_tensor::<f32>()?.1.to_vec()
+            io.bind_input("ids", &g.ids_m)?;
+            io.bind_input("last", &g.last_m)?;
+            let _ = s.run_binding(io)?;
+            Ok(g.logits_m.extract_tensor_mut().1)
         } else {
-            let mut tok = vec![0i64; b_n];
-            let mut pos = vec![0i64; b_n];
-            let mut last = Vec::with_capacity(b_n * 2);
-            let cache = self.cache;
-            for b in 0..b_n {
-                last.push(b as i64);
-                last.push(0);
-                let row_mask = &mut self.step_mask[b * cache..(b + 1) * cache];
-                let w_start = b * HEADS * HEAD_DIM;
-                let row_widx = &mut self.step_widx[w_start..w_start + HEADS * HEAD_DIM];
-                if starts[b] == usize::MAX {
-                    // 終了した行は末尾の空き場所へ書き、先頭1つだけ見えるようにして NaN を防ぐ
-                    row_mask.fill(NEG_MASK);
-                    row_mask[0] = ZERO_MASK;
-                    row_widx.fill((cache - 1) as i64);
-                } else {
-                    let st = starts[b];
-                    tok[b] = ids[b][0];
-                    pos[b] = st as i64;
-                    let keep = (st + 1).min(cache);
-                    row_mask[..keep].fill(ZERO_MASK);
-                    row_mask[keep..].fill(NEG_MASK);
-                    row_widx.fill(st as i64);
+            {
+                let tbuf = g.tok_o.extract_tensor_mut().1;
+                let pbuf = g.pos_o.extract_tensor_mut().1;
+                let mbuf = g.mask_o.extract_tensor_mut().1;
+                let wbuf = g.widx_o.extract_tensor_mut().1;
+                for b in 0..b_n {
+                    let rm = &mut mbuf[b * cache..(b + 1) * cache];
+                    let rw = &mut wbuf[b * HEADS * HEAD_DIM..(b + 1) * HEADS * HEAD_DIM];
+                    if starts[b] == usize::MAX {
+                        // 終了した行は末尾の空き場所へ書き、先頭1つだけ見えるようにして NaN を防ぐ
+                        tbuf[b] = 0;
+                        pbuf[b] = 0;
+                        rm.fill(NEG_MASK);
+                        rm[0] = ZERO_MASK;
+                        rw.fill((cache - 1) as i64);
+                    } else {
+                        let st = starts[b];
+                        tbuf[b] = ids[b][0];
+                        pbuf[b] = st as i64;
+                        let keep = (st + 1).min(cache);
+                        rm[..keep].fill(ZERO_MASK);
+                        rm[keep..].fill(NEG_MASK);
+                        rw.fill(st as i64);
+                    }
                 }
             }
             let (s, io) = &mut self.one;
-            io.bind_input("ids", &Tensor::from_array(([b_n, 1], tok))?)?;
-            io.bind_input("pos", &Tensor::from_array(([b_n, 1], pos))?)?;
-            io.bind_input("last", &Tensor::from_array(([b_n, 2], last))?)?;
-            io.bind_input("attn_mask", &Tensor::from_array(([b_n, 1, 1, cache], self.step_mask.clone()))?)?;
-            io.bind_input(
-                "write_idx",
-                &Tensor::from_array(([b_n, HEADS, 1, HEAD_DIM], self.step_widx.clone()))?,
-            )?;
-            let out = s.run_binding(io)?;
-            out["logits"].try_extract_tensor::<f32>()?.1.to_vec()
-        };
-        let vocab = logits.len() / b_n;
-        Ok(logits.chunks_exact(vocab).map(|r| r.to_vec()).collect())
+            io.bind_input("ids", &g.tok_o)?;
+            io.bind_input("pos", &g.pos_o)?;
+            io.bind_input("attn_mask", &g.mask_o)?;
+            io.bind_input("write_idx", &g.widx_o)?;
+            let _ = s.run_binding(io)?;
+            Ok(g.logits_o.extract_tensor_mut().1)
+        }
     }
 }
 
@@ -412,8 +454,25 @@ impl Model {
         let dir = &model_dir(rules);
         let g = gpu.as_ref();
         let mel = Mel::new(&std::fs::read(dir.join("mel.bin"))?)?;
-        let s = session(dir, "encoder.onnx", g, &[])?;
-        let mut cross = tensors(&s, g, &[1, 1024, 768])?;
+        let enc_file = match g {
+            Some(_) => ensure_graph(dir, "encoder_gpu.onnx", GPU_ENCODER)?,
+            None => "encoder.onnx",
+        };
+        let s = session(dir, enc_file, g, &[])?;
+        let mut cross = if g.is_some() {
+            let place =
+                MemoryInfo::new(AllocationDevice::DIRECTML, 0, AllocatorType::Device, MemoryType::Default)?;
+            let from = Allocator::new(&s, place)?;
+            (0..LAYERS * 2)
+                .map(|i| {
+                    let shape =
+                        if i % 2 == 0 { [1, HEADS, HEAD_DIM, 1024] } else { [1, HEADS, 1024, HEAD_DIM] };
+                    Ok(Tensor::new(&from, shape.to_vec())?)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            tensors(&s, g, &[1, 1024, 768])?
+        };
         let mut io = s.create_binding()?;
         for (name, v) in names("cross", "k", "v").zip(&mut cross) {
             io.bind_output(name, v)?;
@@ -501,9 +560,13 @@ impl Model {
         had.unwrap_or(i)
     }
 
-    /// batch >= 2 用の段階。メモリが足りなくなったら batch = 1 へ戻すための目印として Err を返す。
-    fn size_for_batch(&self, n: usize) -> usize {
-        (0..SIZES.len()).find(|&i| n <= SIZES[i].0).unwrap_or(SIZES.len() - 1)
+    /// batch >= 2 用の段階。生成分の余裕を持たせ、不要な段階の組み直しを避ける。
+    fn size_for_batch(&self, n: usize, headroom: usize) -> usize {
+        let need = n + headroom;
+        (0..BATCH_SIZES.len())
+            .find(|&i| n <= BATCH_SIZES[i].0 && need <= BATCH_SIZES[i].1)
+            .or_else(|| (0..BATCH_SIZES.len()).find(|&i| n <= BATCH_SIZES[i].0))
+            .unwrap_or(BATCH_SIZES.len() - 1)
     }
 
     /// 長さ n まで扱える最小の Decoder (batch = 1)。
@@ -540,15 +603,17 @@ impl Model {
             self.batch_decoders.push(entry);
             return Ok(&mut self.batch_decoders.last_mut().unwrap().1);
         }
-        // 大きい段階 (tier >= 2) や tight 時は単独で置き、通常でも最大2つまでに制限する
-        let keep = if self.tight || tier >= 2 { 0 } else { 1 };
+        // 最大段階 (2560) や tight 時だけ単独で置き、通常は2つまで同時に保持して再ビルドを防ぐ
+        let solo = BATCH_SIZES.len() - 1;
+        let keep = if self.tight || tier == solo { 0 } else { 1 };
         while self.batch_decoders.len() > keep {
             self.batch_decoders.remove(0);
         }
-        if self.batch_decoders.iter().any(|(t, _)| *t >= 2) {
+        if self.batch_decoders.iter().any(|(t, _)| *t == solo) {
             self.batch_decoders.clear();
         }
-        let new = || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, SIZES[tier], batch);
+        let new =
+            || Decoder::new(&self.dir, self.rules, self.gpu.as_ref(), &self.cross, BATCH_SIZES[tier], batch);
         let made = new()
             .or_else(|_| {
                 self.tight = true;
@@ -629,13 +694,17 @@ impl Model {
         let mut all: Vec<Vec<i64>> = prompts.iter().map(|p| p.to_vec()).collect();
         let mut done = vec![false; b_n];
 
+        let dev = self.device().to_string();
         let max_len = all.iter().map(Vec::len).max().unwrap_or(0);
-        let mut tier = self.size_for_batch(max_len);
+        let headroom = if rules.first { 750 } else { 220 };
+        let mut tier = self.size_for_batch(max_len, headroom);
         self.listen(&x)?;
         let mut d = self.batch_decoder(tier, b_n)?;
+        let vocab = d.gpu_state.as_ref().unwrap().vocab;
+        let mut cur_cache = d.cache;
         let refs: Vec<&[i64]> = all.iter().map(Vec::as_slice).collect();
         let starts = vec![0usize; b_n];
-        let mut logits = d.read_gpu(&refs, &starts)?;
+        let mut logits = d.read_gpu_slice(&refs, &starts)?;
 
         while (0..b_n).any(|b| !done[b] && all[b].len() < MAX_TOKENS) {
             if stop.load(Relaxed) {
@@ -646,14 +715,15 @@ impl Model {
                 if done[b] {
                     continue;
                 }
-                if logits[b].iter().any(|v| v.is_nan()) {
-                    bail!("{} の計算が途中で壊れました", self.device());
+                let row = &mut logits[b * vocab..(b + 1) * vocab];
+                if row.iter().any(|v| v.is_nan()) {
+                    bail!("{dev} の計算が途中で壊れました");
                 }
-                let t = pick(b, &mut logits[b]);
+                let t = pick(b, row);
                 all[b].push(t);
                 if rules.ends(t) || all[b].len() >= MAX_TOKENS {
                     done[b] = true;
-                } else if all[b].len() > d.cache {
+                } else if all[b].len() > cur_cache {
                     need_bump = true;
                 }
             }
@@ -663,17 +733,21 @@ impl Model {
             if need_bump {
                 let next_max =
                     all.iter().zip(&done).filter(|&(_, &f)| !f).map(|(v, _)| v.len()).max().unwrap();
-                tier = self.size_for_batch(next_max);
+                tier = self.size_for_batch(next_max, 220);
                 d = self.batch_decoder(tier, b_n)?;
+                cur_cache = d.cache;
                 let refs: Vec<&[i64]> =
                     (0..b_n).map(|b| if done[b] { &[0i64][..] } else { all[b].as_slice() }).collect();
-                logits = d.read_gpu(&refs, &vec![0usize; b_n])?;
+                logits = d.read_gpu_slice(&refs, &vec![0usize; b_n])?;
             } else {
-                let last_toks: Vec<[i64; 1]> = all.iter().map(|v| [*v.last().unwrap()]).collect();
-                let refs: Vec<&[i64]> = last_toks.iter().map(|r| r.as_slice()).collect();
-                let next_starts: Vec<usize> =
-                    (0..b_n).map(|b| if done[b] { usize::MAX } else { all[b].len() - 1 }).collect();
-                logits = d.read_gpu(&refs, &next_starts)?;
+                let mut toks = [0i64; MAX_BATCH];
+                let mut next_starts = [0usize; MAX_BATCH];
+                for b in 0..b_n {
+                    toks[b] = *all[b].last().unwrap();
+                    next_starts[b] = if done[b] { usize::MAX } else { all[b].len() - 1 };
+                }
+                let refs: Vec<&[i64]> = toks[..b_n].iter().map(std::slice::from_ref).collect();
+                logits = d.read_gpu_slice(&refs, &next_starts[..b_n])?;
             }
         }
         Ok(all.into_iter().zip(prompts).map(|(mut v, p)| v.split_off(p.len())).collect())

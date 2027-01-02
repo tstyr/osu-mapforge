@@ -196,11 +196,38 @@ def recipe(w: dict, out: Path) -> dict:
     }
 
 
-def decoder_gpu(src: Path, dst: Path) -> None:
+def encoder_gpu(src: Path, dst: Path) -> None:
+    """cross_k/v をあらかじめ [1, HEADS, HEAD, SRC] / [1, HEADS, SRC, HEAD] に並べ替えて出力する。"""
+    m = onnx.load(str(src), load_external_data=False)
+    m.graph.initializer.append(nh.from_array(np.array([1, SRC, HEADS, HEAD], dtype=np.int64), "cross_pack_shape"))
+    for node in m.graph.node:
+        if node.op_type == "Identity" and len(node.output) == 1 and node.output[0].startswith("cross_"):
+            node.output[0] = node.output[0] + "_raw"
+    for i in range(LAYERS):
+        for kv, perm, shape in (
+            ("k", [0, 2, 3, 1], [1, HEADS, HEAD, SRC]),
+            ("v", [0, 2, 1, 3], [1, HEADS, SRC, HEAD]),
+        ):
+            cname = f"cross_{kv}{i}"
+            m.graph.node.append(
+                h.make_node("Reshape", [cname + "_raw", "cross_pack_shape"], [cname + "_r"], name=f"pack_r_{kv}{i}")
+            )
+            m.graph.node.append(
+                h.make_node("Transpose", [cname + "_r"], [cname], perm=perm, name=f"pack_t_{kv}{i}")
+            )
+            for vo in m.graph.output:
+                if vo.name == cname:
+                    del vo.type.tensor_type.shape.dim[:]
+                    for d in shape:
+                        vo.type.tensor_type.shape.dim.add().dim_value = d
+    onnx.save_model(m, str(dst))
+
+
+def decoder_gpu(src: Path, dst: Path, *, prefill: bool = False) -> None:
     """DirectML 向けに GroupQueryAttention / MultiHeadAttention を標準 ONNX 演算へ展開する。
 
     12層全体を 1 つの DmlFusedNode に融合し、batch / seq / cache のオーバーライドで
-    複数難易度のバッチ推論と cross_k/v ブロードキャスト共有ができる。
+    複数難易度のバッチ推論とパック済み cross_k/v ブロードキャスト共有ができる。
     重みは既存の decoder.bin をそのまま参照する。
     """
     m = onnx.load(str(src), load_external_data=False)
@@ -217,8 +244,12 @@ def decoder_gpu(src: Path, dst: Path) -> None:
         elif vi.name.startswith("past_"):
             vi.type.tensor_type.shape.dim[0].dim_param = "batch"
             vi.type.tensor_type.shape.dim[2].dim_param = "cache"
-        elif vi.name.startswith("cross_"):
-            vi.type.tensor_type.shape.dim[0].dim_value = 1
+        elif vi.name.startswith("cross_k"):
+            new_inputs.append(h.make_tensor_value_info(vi.name, T.FLOAT16, [1, HEADS, HEAD, SRC]))
+            continue
+        elif vi.name.startswith("cross_v"):
+            new_inputs.append(h.make_tensor_value_info(vi.name, T.FLOAT16, [1, HEADS, SRC, HEAD]))
+            continue
         new_inputs.append(vi)
     new_inputs.append(h.make_tensor_value_info("attn_mask", T.FLOAT16, ["batch", 1, "seq", "cache"]))
     new_inputs.append(h.make_tensor_value_info("write_idx", T.INT64, ["batch", HEADS, "seq", HEAD]))
@@ -235,12 +266,31 @@ def decoder_gpu(src: Path, dst: Path) -> None:
     inits.extend([
         nh.from_array(np.array(1.0 / np.sqrt(HEAD), dtype=np.float16), "attn_scale"),
         nh.from_array(np.array([0, 0, HEADS, HEAD], dtype=np.int64), "q_shape"),
-        nh.from_array(np.array([1, SRC, HEADS, HEAD], dtype=np.int64), "c_shape"),
         nh.from_array(np.array([0, 0, DIM], dtype=np.int64), "o_shape"),
         nh.from_array(np.array([1], dtype=np.int64), "unsq_axis"),
     ])
 
+    def last_row(x: str, name: str) -> str:
+        g, y = name + "_g", name + "_q"
+        new_nodes.append(h.make_node("GatherND", [x, "last"], [g], name=g))
+        new_nodes.append(h.make_node("Unsqueeze", [g, "unsq_axis"], [y], name=y))
+        return y
+
+    # prefill 時は最終層だけ last 位置の query と residual を切り出して計算量を減らす
+    last_bias = f"transformer.model.decoder.layers.{LAYERS - 1}.self_attn.o.b"
+    residual_rhs = None
+    aliases: dict[str, str] = {}
     for node in m.graph.node:
+        if prefill:
+            for j, x in enumerate(node.input):
+                node.input[j] = aliases.get(x, x)
+            if node.op_type == "Add" and node.input[1] == last_bias:
+                residual_rhs = node.output[0]
+            elif node.op_type == "Add" and node.input[1] == residual_rhs:
+                node.input[0] = last_row(node.input[0], "last_res")
+            elif node.op_type == "Gather" and node.input[1] == "last":
+                aliases[node.output[0]] = node.input[0]
+                continue
         if node.op_type == "GroupQueryAttention":
             q, k, v, past_k, past_v, _, _ = node.input
             out_y, pres_k, pres_v = node.output
@@ -252,6 +302,9 @@ def decoder_gpu(src: Path, dst: Path) -> None:
                 new_nodes.append(h.make_node("Transpose", [r], [tr], name=tr, perm=[0, 2, 1, 3]))
                 return tr
 
+            final = prefill and pres_k == f"present_k{LAYERS - 1}"
+            if final:
+                q = last_row(q, "last_query")
             qt, kt, vt = bshd(q, "q"), bshd(k, "k"), bshd(v, "v")
             new_nodes.append(h.make_node("ScatterElements", [past_k, "write_idx", kt], [pres_k], name=f"{pfx}_sk", axis=2))
             new_nodes.append(h.make_node("ScatterElements", [past_v, "write_idx", vt], [pres_v], name=f"{pfx}_sv", axis=2))
@@ -260,7 +313,11 @@ def decoder_gpu(src: Path, dst: Path) -> None:
             sc, scs, scm, sm, av, avt = [f"{pfx}_{s}" for s in ("sc", "scs", "scm", "sm", "av", "avt")]
             new_nodes.append(h.make_node("MatMul", [qt, kt_t], [sc], name=sc))
             new_nodes.append(h.make_node("Mul", [sc, "attn_scale"], [scs], name=scs))
-            new_nodes.append(h.make_node("Add", [scs, "attn_mask"], [scm], name=scm))
+            mask = "attn_mask"
+            if final:
+                new_nodes.append(h.make_node("Transpose", [mask], ["maskrows"], name="maskrows", perm=[0, 2, 1, 3]))
+                mask = last_row("maskrows", "last_mask")
+            new_nodes.append(h.make_node("Add", [scs, mask], [scm], name=scm))
             new_nodes.append(h.make_node("Softmax", [scm], [sm], name=sm, axis=-1))
             new_nodes.append(h.make_node("MatMul", [sm, pres_v], [av], name=av))
             new_nodes.append(h.make_node("Transpose", [av], [avt], name=avt, perm=[0, 2, 1, 3]))
@@ -269,21 +326,14 @@ def decoder_gpu(src: Path, dst: Path) -> None:
             q, ck, cv = node.input
             out_y = node.output[0]
             pfx = node.name
-
-            def bshd_c(inp: str, tag: str, sh: str, perm: list[int]) -> str:
-                r, tr = f"{pfx}_{tag}_r", f"{pfx}_{tag}_t"
-                new_nodes.append(h.make_node("Reshape", [inp, sh], [r], name=r))
-                new_nodes.append(h.make_node("Transpose", [r], [tr], name=tr, perm=perm))
-                return tr
-
-            qt = bshd_c(q, "q", "q_shape", [0, 2, 1, 3])
-            kt_t = bshd_c(ck, "ck", "c_shape", [0, 2, 3, 1])
-            vt = bshd_c(cv, "cv", "c_shape", [0, 2, 1, 3])
+            r, qt = f"{pfx}_q_r", f"{pfx}_q_t"
+            new_nodes.append(h.make_node("Reshape", [q, "q_shape"], [r], name=r))
+            new_nodes.append(h.make_node("Transpose", [r], [qt], name=qt, perm=[0, 2, 1, 3]))
             sc, scs, sm, av, avt = [f"{pfx}_{s}" for s in ("sc", "scs", "sm", "av", "avt")]
-            new_nodes.append(h.make_node("MatMul", [qt, kt_t], [sc], name=sc))
+            new_nodes.append(h.make_node("MatMul", [qt, ck], [sc], name=sc))
             new_nodes.append(h.make_node("Mul", [sc, "attn_scale"], [scs], name=scs))
             new_nodes.append(h.make_node("Softmax", [scs], [sm], name=sm, axis=-1))
-            new_nodes.append(h.make_node("MatMul", [sm, vt], [av], name=av))
+            new_nodes.append(h.make_node("MatMul", [sm, cv], [av], name=av))
             new_nodes.append(h.make_node("Transpose", [av], [avt], name=avt, perm=[0, 2, 1, 3]))
             new_nodes.append(h.make_node("Reshape", [avt, "o_shape"], [out_y], name=f"{pfx}_o"))
         elif node.op_type == "Gather" and node.input[1] == "last":
@@ -305,7 +355,9 @@ def main() -> None:
     encoder(w, fp16, out / "encoder.onnx")
     decoder(w, fp16, out / "decoder.onnx")
     if fp16:
+        encoder_gpu(out / "encoder.onnx", out / "encoder_gpu.onnx")
         decoder_gpu(out / "decoder.onnx", out / "decoder_gpu.onnx")
+        decoder_gpu(out / "decoder.onnx", out / "decoder_prefill.onnx", prefill=True)
     w["spectrogram.transform.mel_scale.fb"].astype("<f4").tofile(out / "mel.bin")
     (out / "weights.json").write_text(json.dumps(recipe(w, out), separators=(",", ":")), "utf-8")
     for f in sorted(out.iterdir()):

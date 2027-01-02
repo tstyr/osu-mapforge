@@ -72,7 +72,7 @@ impl Rules {
         if let Some(t) = since {
             logits[TIME.start as usize..t as usize].fill(f32::NEG_INFINITY);
         }
-        logits.iter_mut().for_each(|v| *v /= temperature);
+        logits.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v /= temperature);
         if self.first {
             return;
         }
@@ -82,7 +82,8 @@ impl Rules {
         past.fill(f32::NEG_INFINITY);
         let all = log_add(gone, allowed);
         if allowed.is_finite() {
-            rest.iter_mut().for_each(|v| *v += all - allowed);
+            let delta = all - allowed;
+            rest.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v += delta);
         } else {
             logits[EOS as usize] = log_add(logits[EOS as usize], all);
         }
@@ -91,7 +92,11 @@ impl Rules {
 
 fn log_sum(x: &[f32]) -> f32 {
     let top = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if top.is_finite() { top + x.iter().map(|v| (v - top).exp()).sum::<f32>().ln() } else { top }
+    if top.is_finite() {
+        top + x.iter().filter(|v| v.is_finite()).map(|v| (v - top).exp()).sum::<f32>().ln()
+    } else {
+        top
+    }
 }
 
 fn log_add(a: f32, b: f32) -> f32 {

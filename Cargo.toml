@@ -1,6 +1,6 @@
 [package]
 name = "mapforge"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.90"
 description = "好きな曲から osu! の譜面 (.osz) を作るツール"

@@ -63,8 +63,11 @@ function sync() {
   for (const id of ["title", "artist", "titleAscii", "artistAscii", "backPick", "backClear", "level"]) $(id).disabled = !on;
   $("other").hidden = !song; $("other").disabled = busy;
   for (const b of $("names").querySelectorAll(".drop-map")) b.disabled = busy;
-  $("redo").disabled = busy;
-  $("redo").hidden = !(sel && maps.length);
+  $("remakeOne").hidden = !maps.length;
+  $("remakeOne").disabled = busy;
+  $("redo").hidden = !maps.length;
+  $("redo").disabled = busy || !sel;
+  $("redo").title = sel ? "選んだ範囲だけ作り直します" : "下の帯をドラッグして範囲を選ぶと押せます";
   $("get").hidden = !maps.length || busy;
   $("video").hidden = !maps.length || busy || maps[cur]?.mode !== "osu"; // 動画の道具が対応していない
   $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? `譜面を${total()}個作る` : song.stale ? `今の拍で${total()}個作り直す` : `${total()}個追加する`; $("make").disabled = $("remake").disabled = !total();
@@ -580,6 +583,11 @@ async function setSkin(opt) {
 $("skinPick").onclick = () => $("skinFile").click();
 $("skinFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) setSkin({ method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: f }); };
 $("skinClear").onclick = () => setSkin({ method: "DELETE" });
+$("remakeOne").onclick = () => {
+  const m = maps[cur];
+  if (!m || !confirm(`${m.name} ★${m.stars.toFixed(2)}（${m.how}）を作り直します。元の譜面は入れ替わります。`)) return;
+  long(async () => setAll(await wait(await post(`/api/song/${song.id}/map/${m.id}/remake`, {}))));
+};
 $("redo").onclick = () => long(async () => {
   maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { map: maps[cur].id, start: sel[0], end: sel[1] }))); listMaps();
 });

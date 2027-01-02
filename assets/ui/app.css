@@ -113,8 +113,10 @@ input[type="range"] { accent-color: var(--ink); min-width: 0; }
 #clock { font-variant-numeric: tabular-nums; min-width: 92px; }
 .info { flex: 1; color: var(--soft); min-width: 120px; }
 .get { border: 0; background: var(--ink); color: #fff; padding: 6px 16px; border-radius: 99px; font-weight: 700; text-decoration: none; }
-#redo { background: var(--sun); border-color: var(--ink); font-weight: 700; }
+#redo:enabled { background: var(--sun); border-color: var(--ink); font-weight: 700; }
+#remakeOne { font-weight: 700; }
 .lanes { display: grid; grid-template-columns: 236px minmax(0, 1fr); background: var(--sheet); border-radius: 12px; overflow: hidden auto; max-height: max(132px, 30vh); }
+.lanes canvas { cursor: crosshair; }
 .names { padding-top: 52px; }
 .names div { display: flex; height: 26px; }
 .names button { border: 0; border-radius: 0; background: none; padding: 0 9px; }

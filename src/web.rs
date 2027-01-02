@@ -258,6 +258,7 @@ fn app(device: Device) -> Router {
         .route("/api/song/{id}/background", get(background).post(set_background).delete(no_background))
         .route("/api/song/{id}/make", post(make))
         .route("/api/song/{id}/map/{map}", delete(drop_map))
+        .route("/api/song/{id}/map/{map}/remake", post(remake_one))
         .route("/api/song/{id}/redo", post(redo))
         .route("/api/song/{id}/osz", post(osz))
         .route("/api/song/{id}/video/{map}", post(make_video))
@@ -752,6 +753,35 @@ async fn drop_map(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Rep
         view(&s)
     };
     Ok(Json(aside(work).await?))
+}
+
+async fn remake_one(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Reply {
+    let s = app.session(&id).await?;
+    app.start(move |maker, tell| {
+        let e = {
+            let maps = s.maps.lock().unwrap();
+            maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?.clone()
+        };
+        let mut opt = Options { seed: fastrand::u64(..1 << 40), ..e.opt.clone() };
+        if opt.engine == Engine::Style {
+            opt.style = load_style(&e.style)?;
+        }
+        let head = format!("{} ★{:.2} を作り直しています", opt.mode.label(), e.made.target);
+        tell(&head);
+        let p = s.project.read().unwrap().clone();
+        let made = maker.make(&p, e.made.target, &opt, &|t| tell(&format!("{head} {t}")))?;
+        {
+            let mut maps = s.maps.lock().unwrap();
+            let i = maps.iter().position(|m| m.id == map).context("その譜面はもうありません")?;
+            maps[i].made = made;
+            maps[i].opt.seed = opt.seed;
+            maps.sort_by(|a, b| a.opt.mode.cmp(&b.opt.mode).then(a.made.stars.total_cmp(&b.made.stars)));
+            s.save(&maps)?;
+        }
+        let mut v = view(&s)?;
+        v["added"] = json!([map]);
+        Ok(v)
+    })
 }
 
 #[derive(Deserialize)]

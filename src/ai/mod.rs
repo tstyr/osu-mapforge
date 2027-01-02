@@ -239,51 +239,55 @@ pub fn make_maps_knowing(
             eased_log(mode, raw, made.stars, log);
             let need_retry = (opt.careful && (made.stars - stars).abs() >= CAREFUL_CLOSE)
                 || (trial.is_none() && (made.stars - stars).abs() >= CLOSE);
-            if !need_retry || stop.load(Relaxed) {
-                out.push(made);
-                continue;
-            }
-            // 外れたものだけ、これまでの結果を使って作り直す
-            let max_tries = if opt.careful { CAREFUL_TRIES - 1 } else { 1 };
-            let close = if opt.careful { CAREFUL_CLOSE } else { CLOSE };
-            let mut tried = vec![(ask, raw)];
-            let mut best = (made, 0usize);
-            let mut next = next_ask(&tried, stars + lift_for(song, stars, mode));
-            let mut cur_ask = ask;
-            for k in 0..max_tries {
-                let stuck = (next - cur_ask).abs() < if opt.careful { 0.05 } else { 0.3 };
-                if stuck && (!opt.careful || (best.0.stars - stars).abs() > 1.0) {
-                    break;
-                }
-                log(&format!("★{:.2} でした。★{stars} に近づくよう作り直します", best.0.stars));
-                let retry_opt = Options { seed: opt.seed.wrapping_add((k + 1) as u64), ..opt.clone() };
-                let got = attempt(model, song, audio, stars, next, &retry_opt, None, &|p, eta| {
-                    log(&format!("AIで生成中（{}回目） {p}%{eta}", k + 2))
-                });
-                let (m2, raw2) = match got {
-                    Ok(v) => v,
-                    Err(_) if stop.load(Relaxed) => break,
-                    Err(e) => {
-                        log(&format!("作り直しに失敗しました: {e:#}"));
+            let mut best_made = if !need_retry || stop.load(Relaxed) {
+                made
+            } else {
+                // 外れたものだけ、これまでの結果を使って作り直す
+                let max_tries = if opt.careful { CAREFUL_TRIES - 1 } else { 1 };
+                let close = if opt.careful { CAREFUL_CLOSE } else { CLOSE };
+                let mut tried = vec![(ask, raw)];
+                let mut best = (made, 0usize);
+                let mut next = next_ask(&tried, stars + lift_for(song, stars, mode));
+                let mut cur_ask = ask;
+                for k in 0..max_tries {
+                    let stuck = (next - cur_ask).abs() < if opt.careful { 0.05 } else { 0.3 };
+                    if stuck && (!opt.careful || (best.0.stars - stars).abs() > 1.0) {
                         break;
                     }
-                };
-                known.of(song, &opt).add(next, raw2);
-                tried.push((next, raw2));
-                eased_log(mode, raw2, m2.stars, log);
-                if (m2.stars - stars).abs() < (best.0.stars - stars).abs() {
-                    best = (m2, k + 1);
+                    log(&format!("★{:.2} でした。★{stars} に近づくよう作り直します", best.0.stars));
+                    let retry_opt = Options { seed: opt.seed.wrapping_add((k + 1) as u64), ..opt.clone() };
+                    let got = attempt(model, song, audio, stars, next, &retry_opt, None, &|p, eta| {
+                        log(&format!("AIで生成中（{}回目） {p}%{eta}", k + 2))
+                    });
+                    let (m2, raw2) = match got {
+                        Ok(v) => v,
+                        Err(_) if stop.load(Relaxed) => break,
+                        Err(e) => {
+                            log(&format!("作り直しに失敗しました: {e:#}"));
+                            break;
+                        }
+                    };
+                    known.of(song, &opt).add(next, raw2);
+                    tried.push((next, raw2));
+                    eased_log(mode, raw2, m2.stars, log);
+                    if (m2.stars - stars).abs() < (best.0.stars - stars).abs() {
+                        best = (m2, k + 1);
+                    }
+                    cur_ask = next;
+                    next = next_ask(&tried, stars + lift_for(song, stars, mode));
+                    if (best.0.stars - stars).abs() < close {
+                        break;
+                    }
                 }
-                cur_ask = next;
-                next = next_ask(&tried, stars + lift_for(song, stars, mode));
-                if (best.0.stars - stars).abs() < close {
-                    break;
+                if best.1 > 0 {
+                    log(&format!("{}回目の ★{:.2} を使います", best.1 + 1, best.0.stars));
                 }
+                best.0
+            };
+            if !stop.load(Relaxed) {
+                best_made = repair_loud_gaps(model, song, audio, best_made, &opt, known, log)?;
             }
-            if best.1 > 0 {
-                log(&format!("{}回目の ★{:.2} を使います", best.1 + 1, best.0.stars));
-            }
-            out.push(best.0);
+            out.push(best_made);
         }
     }
     Ok(out)
@@ -332,7 +336,7 @@ pub fn make_map_knowing(
     let trial = (song.end - song.start > 2.5 * TRIAL).then(|| busiest(song));
     let lift = lift_for(song, stars, opt.mode);
     let plan = Plan { stars, lift, trial: trial.is_some(), careful: opt.careful };
-    plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
+    let made = plan.carry_out(known.of(song, opt), &|| stop.load(Relaxed), log, |t| match t.round {
         None => {
             let (made, raw) = run(t.ask, opt.seed, trial, "AIで難しさを合わせています")?;
             Ok((made, raw / TRIAL_SHARE, 0.0))
@@ -344,7 +348,84 @@ pub fn make_map_knowing(
             eased_log(opt.mode, raw, got, log);
             Ok((made, raw, got))
         }
-    })
+    })?;
+    repair_loud_gaps(model, song, audio, made, opt, known, log)
+}
+
+/// 曲が鳴り続けているのに AI が途中で 3.7 秒以上の空白（休憩）を作ってしまった区間 (ms) を探す。
+fn loud_gaps(bm: &Beatmap, song: &Song) -> Vec<(i32, i32)> {
+    const MIN_GAP_MS: i32 = 3700;
+    const EDGE_PAD_MS: i32 = 350;
+    let raw = &song.features.loud;
+    if raw.is_empty() {
+        return vec![];
+    }
+    // 1秒ごとの最大音量（ビートの合間には左右されず、本当に静かな箇所だけを見分ける）
+    let step = FPS.round() as usize;
+    let blocks: Vec<f32> =
+        raw.chunks(step.max(1)).map(|c| c.iter().copied().fold(f32::NEG_INFINITY, f32::max)).collect();
+    let p90 = crate::math::quantile(&blocks, 0.9);
+    let block_at = |ms: i32| ((ms.max(0) as f64 / 1000.0 * FPS) as usize / step.max(1)).min(blocks.len());
+    bm.objects
+        .windows(2)
+        .filter_map(|w| {
+            let (a, b) = (w[0].end(), w[1].time);
+            if b - a < MIN_GAP_MS {
+                return None;
+            }
+            let (i0, i1) = (block_at(a + EDGE_PAD_MS), block_at(b - EDGE_PAD_MS));
+            if i1 <= i0 + 1 {
+                return None;
+            }
+            let med = crate::math::quantile(&blocks[i0..i1], 0.5);
+            let low = crate::math::quantile(&blocks[i0..i1], 0.1);
+            (med >= p90 - 6.0 && low >= p90 - 11.0).then_some((a, b))
+        })
+        .collect()
+}
+
+/// 音量の大きい所で不自然な長い空白ができたら、その区間だけ別の乱数で埋め直す。
+fn repair_loud_gaps(
+    model: &mut Model,
+    song: &Song,
+    audio: &[f32],
+    mut made: Made,
+    opt: &Options,
+    known: &mut Known,
+    log: &dyn Fn(&str),
+) -> Result<Made> {
+    let gaps = loud_gaps(&made.beatmap, song);
+    if gaps.is_empty() {
+        return Ok(made);
+    }
+    let stop = model.stop.clone();
+    for (idx, (a, b)) in gaps.into_iter().take(3).enumerate() {
+        if stop.load(Relaxed) {
+            break;
+        }
+        let (start, end) = (a + 1, b - 1);
+        if end - start < 500 {
+            continue;
+        }
+        log(&format!(
+            "音の大きい所の長い空白（{:.1}〜{:.1}秒）を埋め直しています",
+            a as f64 / 1000.0,
+            b as f64 / 1000.0
+        ));
+        let retry_opt = Options { seed: opt.seed.wrapping_add(10_000 + idx as u64), ..opt.clone() };
+        let job = Job::Part { start, end, ask: made.ask, jump: jump(&made.beatmap) };
+        let Ok(part) = make_map_knowing(model, song, audio, made.target, &retry_opt, job, known, log) else {
+            if stop.load(Relaxed) {
+                bail!("中止しました");
+            }
+            continue;
+        };
+        let has_notes = part.beatmap.objects.iter().any(|o| o.time >= start && o.end() <= end);
+        if has_notes && let Ok(spliced) = crate::generate::splice(song, &made, &part, start, end) {
+            made = spliced;
+        }
+    }
+    Ok(made)
 }
 
 /// 1回分の頼み方。round は全体を作る何回目か（0 から）、None なら試作。
@@ -850,6 +931,25 @@ mod tests {
         // 鳴っている所は、端の打点も小さい所も全部残る
         assert_eq!((has(2200, 11_801), has(16_200, 35_801)), (49, 99), "{times:?}");
         assert_eq!((has(0, 1800), has(12_400, 15_800), has(36_400, 40_001)), (0, 0, 0), "{times:?}");
+    }
+
+    #[test]
+    fn loud_gaps_catches_unexpected_holes_only() {
+        let s = song_with_rests();
+        let timing = vec![TimingPoint::red(0.0, 400.0, 4)];
+        let objects = vec![
+            HitObject::circle(3_000, 100, 100),
+            HitObject::circle(9_000, 200, 200), // 3..9秒: 音量が大きいのに6秒の空白 -> 検出
+            HitObject::circle(11_000, 250, 250), // 9..11秒: 2秒だけ -> 無視
+            HitObject::circle(17_000, 300, 300), // 11..17秒: 途中に無音あり -> 無視
+            HitObject::circle(20_000, 300, 300),
+            HitObject::circle(23_000, 300, 300),
+            HitObject::circle(25_000, 300, 300),
+            HitObject::circle(27_000, 300, 300),
+            HitObject::circle(33_000, 300, 300), // 27..33秒: 音量が小さい所 (-20dB) -> 無視
+        ];
+        let bm = Beatmap { timing, objects, ..Default::default() };
+        assert_eq!(loud_gaps(&bm, &s), [(3_000, 9_000)]);
     }
 
     #[test]
