@@ -32,6 +32,13 @@ const BIG_STOP: f64 = 2.6;
 const MAX_PUSH: f64 = 0.45;
 /// スライダーの終わりから 1/4 拍前後で次に来るノーツが離れすぎているときの上限（直径が1）
 const MAX_FAST_TAIL: f64 = 1.15;
+/// 短いスライダー同士が近いタイミングで重なるとき（頭どうしがこれ未満、直径が1）は、
+/// 片方を円にして読みやすくする。
+const SLIDER_OVERLAP: f64 = 0.5;
+/// スライダーがこれ以上途切れずに続いたら、途中の短いものを円にして息継ぎを作る
+const MAX_SLIDER_RUN: usize = 4;
+/// 1/4 拍前後の隙間でスライダーがこれ以上立て続けに来たら、途中を円にする
+const MAX_TIGHT_SLIDERS: usize = 2;
 /// 動きの真ん中は、前後これだけの平均 (ms)
 const AROUND: f64 = 1500.0;
 
@@ -287,6 +294,88 @@ fn smooth_streams(bm: &mut Beatmap, stars: f64) {
     }
 }
 
+/// スライダーを円に変える。コンボの頭や叩く音は残す。
+fn to_circle(o: &HitObject) -> HitObject {
+    HitObject {
+        new_combo: o.new_combo,
+        hitsound: o.edge_sounds.first().copied().unwrap_or(o.hitsound),
+        sample: o.edge_samples.first().copied().unwrap_or(o.sample),
+        volume: o.volume,
+        ..HitObject::circle(o.time, o.x, o.y)
+    }
+}
+
+/// 同じ所に重なりがちなスライダーや、延々と途切れず続くスライダーの一部を円にして読みやすくする。
+/// ところどころの 2〜4 連続のスライダーはそのまま残す。
+fn calm_sliders(bm: &mut Beatmap) {
+    let size = 2.0 * radius(bm);
+    // 1. 近い時間で頭どうしがほぼ重なるスライダーは、後ろのほうを円にする
+    for i in 0..bm.objects.len().saturating_sub(1) {
+        if bm.objects[i].kind != Kind::Slider || bm.objects[i + 1].kind != Kind::Slider {
+            continue;
+        }
+        let beat = bm.red_at(bm.objects[i + 1].time as f64).beat_length;
+        let gap = (bm.objects[i + 1].time - bm.objects[i].end()) as f64 / beat;
+        if gap <= 0.6 && far(head(&bm.objects[i]), head(&bm.objects[i + 1])) < SLIDER_OVERLAP * size {
+            bm.objects[i + 1] = to_circle(&bm.objects[i + 1]);
+        }
+    }
+    // 2. 隙間の狭いスライダー (<= 0.35 拍) が 3 個以上続くときは、間の短いものを円にする
+    let mut i = 0;
+    while i < bm.objects.len() {
+        if bm.objects[i].kind != Kind::Slider {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end + 1 < bm.objects.len()
+            && bm.objects[end + 1].kind == Kind::Slider
+            && tight_after_slider(bm, end)
+        {
+            end += 1;
+        }
+        if end - i + 1 > MAX_TIGHT_SLIDERS {
+            let mut k = i + MAX_TIGHT_SLIDERS;
+            while k <= end {
+                let dur = |idx: usize| bm.objects[idx].end() - bm.objects[idx].time;
+                // できるだけ短いスライダーを円に替える
+                let pick = (k.saturating_sub(1)..=k).min_by_key(|&idx| dur(idx)).unwrap_or(k);
+                bm.objects[pick] = to_circle(&bm.objects[pick]);
+                k = pick + MAX_TIGHT_SLIDERS + 1;
+            }
+        }
+        i = end + 1;
+    }
+    // 3. スライダーが 5 個以上ずっと続くときは、途中の短いものを円にして区切りを作る
+    let mut i = 0;
+    while i < bm.objects.len() {
+        if bm.objects[i].kind != Kind::Slider {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end + 1 < bm.objects.len() && bm.objects[end + 1].kind == Kind::Slider {
+            let beat = bm.red_at(bm.objects[end + 1].time as f64).beat_length;
+            if (bm.objects[end + 1].time - bm.objects[end].end()) as f64 / beat > 1.2 {
+                break;
+            }
+            end += 1;
+        }
+        if end - i + 1 > MAX_SLIDER_RUN {
+            let mut start = i;
+            while end - start + 1 > MAX_SLIDER_RUN {
+                let lo = start + 2;
+                let hi = (start + MAX_SLIDER_RUN).min(end);
+                let dur = |idx: usize| bm.objects[idx].end() - bm.objects[idx].time;
+                let pick = (lo..=hi).min_by_key(|&idx| dur(idx)).unwrap_or(hi);
+                bm.objects[pick] = to_circle(&bm.objects[pick]);
+                start = pick + 1;
+            }
+        }
+        i = end + 1;
+    }
+}
+
 /// 一緒に動かすノーツのまとまり。連打と、重ねてあるノーツは形を変えない。
 struct Group {
     notes: std::ops::Range<usize>,
@@ -380,6 +469,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
     let ref_stars = check::stars(bm)?.min(stars);
     let mut bm = thin(bm, ref_stars, interp(ref_stars, &STARS, &BURSTS), f);
     smooth_streams(&mut bm, ref_stars);
+    calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     let groups = groups(&bm);
     let (mut low, mut high) = limits(&bm, ref_stars);
@@ -418,6 +508,7 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
 pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
     let mut bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
     smooth_streams(&mut bm, stars);
+    calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
@@ -489,6 +580,49 @@ mod tests {
             }
         }
         assert!(jump(&new).unwrap() > 1.3 * jump(&old).unwrap(), "{:?} {:?}", jump(&old), jump(&new));
+    }
+
+    #[test]
+    fn calms_overlapping_and_chained_sliders() {
+        let timing = vec![TimingPoint::red(0.0, 375.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.0, od: 8.0, slider_multiplier: 1.6, ..Default::default() };
+        let slider = |t: i32, x: i32, y: i32, len: i32| HitObject {
+            kind: Kind::Slider,
+            curve: 'L',
+            points: vec![(x + 40, y)],
+            slides: 1,
+            length: 40.0,
+            end_time: t + len,
+            ..HitObject::circle(t, x, y)
+        };
+        // 重なる 2 連続スライダー + 8 連続スライダー
+        bm.objects.push(slider(100, 100, 100, 187));
+        bm.objects.push(slider(381, 103, 100, 187));
+        for k in 0..8 {
+            bm.objects.push(slider(2000 + k * 281, 60 + k * 45, 220, 187));
+        }
+        // 普通の 3 連続スライダーはそのまま残す
+        for k in 0..3 {
+            bm.objects.push(slider(6000 + k * 375, 100 + k * 100, 300, 187));
+        }
+        calm_sliders(&mut bm);
+        // 重なるスライダーは後ろが円になる
+        assert_eq!(bm.objects[0].kind, Kind::Slider);
+        assert_eq!(bm.objects[1].kind, Kind::Circle);
+        // 8 連続スライダーは途中に円が入って最大 4 連続以内に収まる
+        let (mut cur, mut best) = (0, 0);
+        for o in &bm.objects[2..10] {
+            if o.kind == Kind::Slider {
+                cur += 1;
+                best = best.max(cur);
+            } else {
+                cur = 0;
+            }
+        }
+        assert!(best <= MAX_SLIDER_RUN, "max run={best}");
+        // 3 連続スライダーはすべてそのまま
+        assert!(bm.objects[10..13].iter().all(|o| o.kind == Kind::Slider));
     }
 
     #[test]
