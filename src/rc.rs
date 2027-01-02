@@ -174,6 +174,10 @@ fn can_fix_ascii(full: &str, cur: &str) -> bool {
 }
 
 pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
+    check_map_with_stars(bm, audio_ms, None)
+}
+
+pub fn check_map_with_stars(bm: &Beatmap, audio_ms: f64, stars: Option<f64>) -> Vec<Finding> {
     if bm.objects.is_empty() {
         return vec![finding("empty", Severity::Error, "ノーツがありません", false)];
     }
@@ -358,6 +362,15 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             true,
         ));
     }
+    let weird_sliders = flow::weird_slider_indices(bm).len();
+    if weird_sliders > 0 {
+        out.push(finding(
+            "slider_weird",
+            Severity::Warn,
+            format!("歪な形のスライダーが {weird_sliders} 件あります"),
+            true,
+        ));
+    }
     let burst_entries = flow::slider_into_burst_indices(bm).len();
     if burst_entries > 0 {
         out.push(finding(
@@ -375,6 +388,18 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             format!("スライダー終点から 1/8 拍前後で大きく飛ぶ箇所が {tight_tails} 件あります"),
             true,
         ));
+    }
+    if bm.game() == Mode::Std {
+        let map_stars = stars.unwrap_or_else(|| crate::check::stars(bm).unwrap_or(5.0));
+        let fast_moves = flow::sudden_fast_move_indices(bm, map_stars).len();
+        if fast_moves > 0 {
+            out.push(finding(
+                "sudden_fast_move",
+                Severity::Warn,
+                format!("急に押しにくい速い移動（1/3〜1/4 拍以下の過大ジャンプ）が {fast_moves} 件あります"),
+                true,
+            ));
+        }
     }
     if overlaps > 0 {
         let label = if keys.is_some() {
@@ -487,7 +512,7 @@ pub fn check_set(ctx: &SetContext<'_>, items: &[(u32, &str, f64, &Beatmap)]) -> 
             mode,
             stars,
             drain_ms: drain,
-            findings: check_map(bm, ctx.audio_ms),
+            findings: check_map_with_stars(bm, ctx.audio_ms, Some(stars)),
         });
     }
     if dup_ver {
@@ -555,6 +580,16 @@ pub fn fix_ascii(
 
 /// 安全に直せる技術的問題だけを自動修正し、(変更があったか, 実施内容一覧) を返す。
 pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (bool, Vec<String>) {
+    fix_map_with_stars(bm, audio_ms, default_preview_ms, None)
+}
+
+/// 目標・現在の ★ を踏まえて自動修正し、(変更があったか, 実施内容一覧) を返す。
+pub fn fix_map_with_stars(
+    bm: &mut Beatmap,
+    audio_ms: f64,
+    default_preview_ms: i32,
+    stars: Option<f64>,
+) -> (bool, Vec<String>) {
     let mut actions = Vec::new();
     let mut changed = false;
     if bm.objects.is_empty() || !bm.has_red() {
@@ -591,6 +626,11 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
         changed = true;
         actions.push(format!("極端なスライダーを補正（円化 {slow_fixed} 件・縮小 {fast_scaled} 件）"));
     }
+    let weird_fixed = flow::calm_weird_sliders(bm);
+    if weird_fixed > 0 {
+        changed = true;
+        actions.push(format!("歪な形のスライダー {weird_fixed} 件を滑らかに補正"));
+    }
     let burst_fixed = flow::calm_slider_into_burst(bm);
     if burst_fixed > 0 {
         changed = true;
@@ -623,6 +663,14 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
     if moved > 0 {
         changed = true;
         actions.push(format!("画面外のノーツ・スライダー {moved} 件を内側へ補正"));
+    }
+    if bm.game() == Mode::Std {
+        let map_stars = stars.unwrap_or_else(|| crate::check::stars(bm).unwrap_or(5.0));
+        let fast_fixed = flow::calm_sudden_fast_moves(bm, map_stars);
+        if fast_fixed > 0 {
+            changed = true;
+            actions.push(format!("急に押しにくい速い移動 {fast_fixed} 件を補正"));
+        }
     }
 
     // 3. 20ms 以内の拍ずれをスナップ
@@ -877,5 +925,45 @@ mod tests {
         assert!(!bm.breaks.is_empty());
         assert!(drain_ms(&bm) < 12_000);
         assert!(!check_map(&bm, 20_000.0).iter().any(|f| f.code == "overlap" || f.code == "breaks_sync"));
+    }
+
+    #[test]
+    fn detects_and_fixes_weird_sliders_and_sudden_fast_moves() {
+        let weird = HitObject {
+            kind: Kind::Slider,
+            curve: 'B',
+            points: vec![(320, 120), (140, 260), (340, 260), (180, 100), (260, 160)],
+            slides: 1,
+            length: 300.0,
+            end_time: 500,
+            ..HitObject::circle(0, 200, 160)
+        };
+        let bm_raw = Beatmap {
+            timing: vec![TimingPoint::red(0.0, 357.14, 4)],
+            cs: 4.0,
+            ar: 9.6,
+            od: 9.1,
+            slider_multiplier: 1.8,
+            objects: vec![
+                weird,
+                HitObject::circle(1000, 440, 330),
+                HitObject::circle(1089, 50, 70),
+                HitObject::circle(50_000, 200, 200),
+            ],
+            preview_time: 5_000,
+            ..Default::default()
+        };
+        let mut bm = bm_raw;
+        let before = check_map_with_stars(&bm, 60_000.0, Some(6.0));
+        assert!(before.iter().any(|f| f.code == "slider_weird" && f.fixable));
+        assert!(before.iter().any(|f| f.code == "sudden_fast_move" && f.fixable));
+
+        let (changed, actions) = fix_map_with_stars(&mut bm, 60_000.0, 5_000, Some(6.0));
+        assert!(changed);
+        assert!(actions.iter().any(|a| a.contains("歪な形のスライダー")));
+        assert!(actions.iter().any(|a| a.contains("急に押しにくい速い移動")));
+
+        let after = check_map_with_stars(&bm, 60_000.0, Some(6.0));
+        assert!(!after.iter().any(|f| f.code == "slider_weird" || f.code == "sudden_fast_move"));
     }
 }

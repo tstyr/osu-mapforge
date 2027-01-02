@@ -8,7 +8,7 @@ use anyhow::Result;
 use crate::analysis::{FPS, Features};
 use crate::check;
 use crate::math::interp;
-use crate::osufile::{Beatmap, HEIGHT, HitObject, Kind, WIDTH, curve_path};
+use crate::osufile::{Beatmap, HEIGHT, HitObject, Kind, WIDTH, control_path, curve_path, fit_inside};
 
 /// ★ごとの、1分あたりの短い連打の数。人の譜面 1136 枚の、多いほうから4分の1の所
 const STARS: [f64; 5] = [2.5, 3.4, 4.6, 5.9, 7.0];
@@ -660,6 +660,342 @@ fn calm_sliders(bm: &mut Beatmap) {
     calm_tight_tail_sliders(bm);
 }
 
+fn polyline_len(pts: &[P]) -> f64 {
+    pts.windows(2).map(|w| far(w[0], w[1])).sum()
+}
+
+/// スライダーの形が極端に歪んでいる（急折れ・自己交差・極端な蛇行やとぐろ）かどうか。
+pub fn is_weird_slider(o: &HitObject) -> bool {
+    if o.kind != Kind::Slider || o.points.is_empty() {
+        return false;
+    }
+    if o.curve == 'L' && o.points.len() >= 2 {
+        let mut raw = Vec::with_capacity(o.points.len() + 1);
+        raw.push(head(o));
+        raw.extend(o.points.iter().map(|&(x, y)| (x as f64, y as f64)));
+        for w in raw.windows(3) {
+            let (v1, v2) = ((w[1].0 - w[0].0, w[1].1 - w[0].1), (w[2].0 - w[1].0, w[2].1 - w[1].1));
+            let (n1, n2) = (v1.0.hypot(v1.1), v2.0.hypot(v2.1));
+            if n1 >= 8.0 && n2 >= 8.0 && (v1.0 * v2.0 + v1.1 * v2.1) / (n1 * n2) < 0.17 {
+                return true;
+            }
+        }
+    }
+    let pts = curve_path(o, 12.0);
+    if pts.len() < 3 {
+        return false;
+    }
+    let chord = far(pts[0], *pts.last().unwrap());
+    if o.length >= 65.0 && chord < o.length * 0.36 {
+        return true;
+    }
+    let mut dirs = Vec::with_capacity(pts.len() - 1);
+    let mut arc = vec![0.0; pts.len()];
+    for (k, w) in pts.windows(2).enumerate() {
+        let d = far(w[0], w[1]);
+        arc[k + 1] = arc[k] + d;
+        if d >= 1.0 {
+            dirs.push(((w[1].0 - w[0].0) / d, (w[1].1 - w[0].1) / d));
+        }
+    }
+    if dirs.len() < 2 {
+        return false;
+    }
+    let (mut total_deg, mut max_step_deg, mut net_deg, mut sign_flips, mut prev_sign) =
+        (0.0f64, 0.0f64, 0.0f64, 0usize, 0i8);
+    for w in dirs.windows(2) {
+        let dot = (w[0].0 * w[1].0 + w[0].1 * w[1].1).clamp(-1.0, 1.0);
+        let cross = w[0].0 * w[1].1 - w[0].1 * w[1].0;
+        let ang = cross.atan2(dot).to_degrees();
+        let abs_ang = ang.abs();
+        total_deg += abs_ang;
+        net_deg += ang;
+        max_step_deg = max_step_deg.max(abs_ang);
+        if abs_ang >= 8.0 {
+            let s = if ang > 0.0 { 1 } else { -1 };
+            if prev_sign != 0 && s != prev_sign {
+                sign_flips += 1;
+            }
+            prev_sign = s;
+        }
+    }
+    let mut max_win_deg = max_step_deg;
+    for k in 0..dirs.len().saturating_sub(2) {
+        let dot = (dirs[k].0 * dirs[k + 2].0 + dirs[k].1 * dirs[k + 2].1).clamp(-1.0, 1.0);
+        let cross = dirs[k].0 * dirs[k + 2].1 - dirs[k].1 * dirs[k + 2].0;
+        max_win_deg = max_win_deg.max(cross.atan2(dot).to_degrees().abs());
+    }
+    if max_step_deg > 72.0 || max_win_deg > 105.0 {
+        return true;
+    }
+    if total_deg > 300.0 || (sign_flips >= 2 && total_deg > 210.0 && total_deg - net_deg.abs() > 80.0) {
+        return true;
+    }
+    for i in 0..pts.len() {
+        for j in (i + 3)..pts.len() {
+            if arc[j] - arc[i] >= 45.0 && far(pts[i], pts[j]) < 18.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 歪な形をした osu! スライダーの位置を返す。
+pub fn weird_slider_indices(bm: &Beatmap) -> Vec<usize> {
+    if bm.game() != crate::osufile::Mode::Std {
+        return vec![];
+    }
+    bm.objects.iter().enumerate().filter(|(_, o)| is_weird_slider(o)).map(|(i, _)| i).collect()
+}
+
+fn reshape_weird_slider(o: &HitObject, next_head: Option<P>) -> Option<HitObject> {
+    let in_box = |p: P| (8.0..=WIDTH - 8.0).contains(&p.0) && (8.0..=HEIGHT - 8.0).contains(&p.1);
+    let inside_curve = |cand: &HitObject| {
+        curve_path(cand, 12.0)
+            .into_iter()
+            .all(|p| (2.0..=WIDTH - 2.0).contains(&p.0) && (2.0..=HEIGHT - 2.0).contains(&p.1))
+    };
+    let try_bezier = |p0: P, p1: P, side: f64| -> Option<HitObject> {
+        let d = far(p0, p1);
+        let seg = o.length;
+        if d < 1.0 || !in_box(p0) {
+            return None;
+        }
+        if seg <= d + 2.0 {
+            let ex = (p0.0 + (p1.0 - p0.0) * (seg / d)).round();
+            let ey = (p0.1 + (p1.1 - p0.1) * (seg / d)).round();
+            if !in_box((ex, ey)) {
+                return None;
+            }
+            let cand = HitObject {
+                x: p0.0.round() as i32,
+                y: p0.1.round() as i32,
+                curve: 'L',
+                points: vec![(ex as i32, ey as i32)],
+                ..o.clone()
+            };
+            return (!is_weird_slider(&cand) && inside_curve(&cand)).then_some(cand);
+        }
+        if d < (0.42 * seg).max(16.0) {
+            return None;
+        }
+        let n = (-(p1.1 - p0.1) / d * side, (p1.0 - p0.0) / d * side);
+        let mid = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
+        let (mut lo, mut hi) = (0.0, 1.5 * seg);
+        for _ in 0..22 {
+            let m = 0.5 * (lo + hi);
+            let c = (mid.0 + m * n.0, mid.1 + m * n.1);
+            let len = polyline_len(&control_path('B', &[p0, c, p1]));
+            if len < seg {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        let h = 0.5 * (lo + hi);
+        let ctrl = ((mid.0 + h * n.0).round(), (mid.1 + h * n.1).round());
+        let p0r = (p0.0.round(), p0.1.round());
+        let p1r = (p1.0.round(), p1.1.round());
+        if !in_box(ctrl) || !in_box(p1r) {
+            return None;
+        }
+        let cand = HitObject {
+            x: p0r.0 as i32,
+            y: p0r.1 as i32,
+            curve: 'B',
+            points: vec![(ctrl.0 as i32, ctrl.1 as i32), (p1r.0 as i32, p1r.1 as i32)],
+            ..o.clone()
+        };
+        (!is_weird_slider(&cand) && inside_curve(&cand)).then_some(cand)
+    };
+
+    let p0 = (o.x as f64, o.y as f64);
+    let p0_in = (p0.0.clamp(16.0, WIDTH - 16.0), p0.1.clamp(16.0, HEIGHT - 16.0));
+    let vis_p1 = curve_path(o, 8.0).last().copied().unwrap_or(p0);
+    let center = (WIDTH * 0.5, HEIGHT * 0.5);
+    let prefer_side = |a: P, b: P| -> [f64; 2] {
+        let d = far(a, b).max(1.0);
+        let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        let n = (-(b.1 - a.1) / d, (b.0 - a.0) / d);
+        if (center.0 - mid.0) * n.0 + (center.1 - mid.1) * n.1 >= 0.0 { [1.0, -1.0] } else { [-1.0, 1.0] }
+    };
+
+    // 1. 元の始点・終点をなるべく保ったまま滑らかな 3 点ベジェ／直線へ整形
+    for s in prefer_side(p0_in, vis_p1) {
+        if let Some(c) = try_bezier(p0_in, vis_p1, s) {
+            return Some(c);
+        }
+    }
+
+    // 2. 折り返しすぎて終点が近すぎる・壁に当たる場合は、自然な向きに滑らかなカーブを作り直す
+    let mut base_dirs = Vec::new();
+    if let Some(nh) = next_head.filter(|&p| o.slides % 2 == 1 && far(p0_in, p) >= 12.0) {
+        let d = far(p0_in, nh);
+        base_dirs.push(((nh.0 - p0_in.0) / d, (nh.1 - p0_in.1) / d));
+    }
+    if far(p0_in, vis_p1) >= 12.0 {
+        let d = far(p0_in, vis_p1);
+        base_dirs.push(((vis_p1.0 - p0_in.0) / d, (vis_p1.1 - p0_in.1) / d));
+    }
+    let to_mid = far(p0_in, center).max(1.0);
+    base_dirs.push(((center.0 - p0_in.0) / to_mid, (center.1 - p0_in.1) / to_mid));
+
+    for ratio in [0.80, 0.96, 0.65] {
+        let dist_t = (o.length * ratio).clamp(16.0, o.length);
+        for &(bx, by) in &base_dirs {
+            for deg in [0.0f64, 40.0, -40.0, 85.0, -85.0, 130.0, -130.0, 180.0] {
+                let (sn, cs) = deg.to_radians().sin_cos();
+                let dir = (bx * cs - by * sn, bx * sn + by * cs);
+                let p1 = (p0_in.0 + dir.0 * dist_t, p0_in.1 + dir.1 * dist_t);
+                for s in prefer_side(p0_in, p1) {
+                    if let Some(c) = try_bezier(p0_in, p1, s) {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 歪な形のスライダーを滑らかなベジェ／直線、または円列に直し、補正件数を返す。
+pub fn calm_weird_sliders(bm: &mut Beatmap) -> usize {
+    if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
+        return 0;
+    }
+    let idxs = weird_slider_indices(bm);
+    if idxs.is_empty() {
+        return 0;
+    }
+    let mut is_weird = vec![false; bm.objects.len()];
+    for &i in &idxs {
+        is_weird[i] = true;
+    }
+    let orig = std::mem::take(&mut bm.objects);
+    let mut out = Vec::with_capacity(orig.len());
+    for (i, o) in orig.iter().enumerate() {
+        if !is_weird[i] {
+            out.push(o.clone());
+            continue;
+        }
+        let next = orig.get(i + 1);
+        let next_head = next.map(head);
+        if let Some(clean) = reshape_weird_slider(o, next_head) {
+            out.push(clean);
+        } else {
+            out.extend(slider_to_circles(bm, o, next.map(|n| n.time)));
+        }
+    }
+    bm.objects = out;
+    idxs.len()
+}
+
+fn fast_move_cap(bm: &Beatmap, prev: &HitObject, cur: &HitObject, stars: f64) -> Option<f64> {
+    if prev.kind == Kind::Spinner || cur.kind == Kind::Spinner || !bm.has_red() {
+        return None;
+    }
+    let dt = (cur.time - prev.end()).max(1) as f64;
+    let beats = dt / bm.red_at(cur.time as f64).beat_length;
+    if beats > 0.35 {
+        return None;
+    }
+    let size = 2.0 * radius(bm);
+    let max_d = interp(stars, &[2.5, 4.0, 5.5, 6.5, 7.5], &[0.45, 0.65, 0.90, 1.10, 1.30])
+        * (dt / 100.0).clamp(0.45, 1.25);
+    Some(max_d * size)
+}
+
+/// ★に対して急すぎる 1/3〜1/4 拍以下の高速度移動の後のノーツ位置を返す。
+pub fn sudden_fast_move_indices(bm: &Beatmap, stars: f64) -> Vec<usize> {
+    if bm.game() != crate::osufile::Mode::Std {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for i in 1..bm.objects.len() {
+        let Some(cap) = fast_move_cap(bm, &bm.objects[i - 1], &bm.objects[i], stars) else {
+            continue;
+        };
+        if far(tail(&bm.objects[i - 1]), head(&bm.objects[i])) > cap * 1.08 {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// 急に押しにくい高速移動を、後ろの連なりの間隔をなるべく保ちつつ上限以内へ寄せる。
+pub fn calm_sudden_fast_moves(bm: &mut Beatmap, stars: f64) -> usize {
+    if bm.game() != crate::osufile::Mode::Std {
+        return 0;
+    }
+    let mut fixed = 0usize;
+    for i in 1..bm.objects.len() {
+        let Some(cap) = fast_move_cap(bm, &bm.objects[i - 1], &bm.objects[i], stars) else {
+            continue;
+        };
+        let from = tail(&bm.objects[i - 1]);
+        let to = head(&bm.objects[i]);
+        let d = far(from, to);
+        if d <= cap * 1.04 || d < 1e-6 {
+            continue;
+        }
+        let target = (from.0 + (to.0 - from.0) * (cap / d), from.1 + (to.1 - from.1) * (cap / d));
+        let (dx, dy) = ((target.0 - to.0).round() as i32, (target.1 - to.1).round() as i32);
+
+        let mut end = i;
+        while end + 1 < bm.objects.len() && end - i < 16 {
+            let next = &bm.objects[end + 1];
+            if next.kind == Kind::Spinner {
+                break;
+            }
+            let beats =
+                (next.time - bm.objects[end].end()).max(1) as f64 / bm.red_at(next.time as f64).beat_length;
+            if beats > 0.35 {
+                break;
+            }
+            end += 1;
+        }
+        let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for p in bm.objects[i..=end].iter().flat_map(|o| match o.kind {
+            Kind::Slider => curve_path(o, 8.0),
+            _ => vec![head(o)],
+        }) {
+            (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
+        }
+        let cdx = dx.clamp((-lo.0).min(0.0).ceil() as i32, (WIDTH - hi.0).max(0.0).floor() as i32);
+        let cdy = dy.clamp((-lo.1).min(0.0).ceil() as i32, (HEIGHT - hi.1).max(0.0).floor() as i32);
+        let moved_to = (to.0 + cdx as f64, to.1 + cdy as f64);
+        if far(from, moved_to) <= cap * 1.06 {
+            for o in &mut bm.objects[i..=end] {
+                (o.x, o.y) = (o.x + cdx, o.y + cdy);
+                o.points.iter_mut().for_each(|p| *p = (p.0 + cdx, p.1 + cdy));
+            }
+        } else {
+            let nx = target.0.round().clamp(16.0, WIDTH - 16.0) as i32;
+            let ny = target.1.round().clamp(16.0, HEIGHT - 16.0) as i32;
+            let (sdx, sdy) = (nx - bm.objects[i].x, ny - bm.objects[i].y);
+            bm.objects[i].x = nx;
+            bm.objects[i].y = ny;
+            bm.objects[i].points.iter_mut().for_each(|p| *p = (p.0 + sdx, p.1 + sdy));
+            fit_inside(&mut bm.objects[i]);
+            if bm.objects[i].kind == Kind::Slider && far(from, head(&bm.objects[i])) > cap * 1.06 {
+                let o = &mut bm.objects[i];
+                let (dx2, dy2) = (nx - o.x, ny - o.y);
+                o.x = nx;
+                o.y = ny;
+                for pt in &mut o.points {
+                    let (rx, ry) = (pt.0 + dx2, pt.1 + dy2);
+                    pt.0 = if rx < 0 || rx > WIDTH as i32 { 2 * nx - rx } else { rx };
+                    pt.1 = if ry < 0 || ry > HEIGHT as i32 { 2 * ny - ry } else { ry };
+                }
+                fit_inside(o);
+            }
+        }
+        fixed += 1;
+    }
+    fixed
+}
+
 /// スライダー終点から 1/8 拍前後（<= 0.18拍）で次ノーツが遠く（> 0.75 * size）へ飛ぶ位置を返す。
 pub fn tight_tail_teleport_indices(bm: &Beatmap) -> Vec<usize> {
     if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
@@ -818,9 +1154,11 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Be
     }
     let mut bm = thin(&base, ref_stars, p, f);
     calm_extreme_sliders(&mut bm);
+    calm_weird_sliders(&mut bm);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, ref_stars, p);
+    calm_sudden_fast_moves(&mut bm, ref_stars);
     let groups = groups(&bm);
     let (mut low, mut high) = limits(&bm, ref_stars, p);
     // 元のジャンプが同じ★の人の譜面より大きすぎるときは、狙いに届かなくても少し抑える
@@ -828,7 +1166,8 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Be
         let human = interp(ref_stars, &STARS, p.jumps);
         if now > 1.15 * human {
             let pull = (1.05 * human / now).clamp(NARROW, 1.0);
-            let calmed = spread(&bm, &groups, pull, p);
+            let mut calmed = spread(&bm, &groups, pull, p);
+            calm_sudden_fast_moves(&mut calmed, ref_stars);
             let got = check::stars(&calmed)?;
             return Ok((calmed, got));
         }
@@ -850,7 +1189,11 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features, clean: bool) -> Result<(Be
             if got > stars { high = share } else { low = share }
         }
     }
-    Ok(best.expect("1回は作る"))
+    let (mut bm, mut got) = best.expect("1回は作る");
+    if calm_sudden_fast_moves(&mut bm, ref_stars) > 0 {
+        got = check::stars(&bm)?;
+    }
+    Ok((bm, got))
 }
 
 /// 一部だけ作り直したものを、まわりの譜面に合わせて整える。jump はまわりのジャンプの大きさ。
@@ -863,9 +1206,11 @@ pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features, cle
     }
     let mut bm = thin(&base, stars, p, f);
     calm_extreme_sliders(&mut bm);
+    calm_weird_sliders(&mut bm);
     calm_sliders(&mut bm);
     cap_fast_tail_jumps(&mut bm);
     smooth_streams(&mut bm, stars, p);
+    calm_sudden_fast_moves(&mut bm, stars);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, p.wide), p),
         _ => bm,
@@ -1225,5 +1570,33 @@ mod tests {
         tight.objects.push(HitObject::circle(178, 306, 236));
         assert_eq!(calm_tight_tail_sliders(&mut tight), 1);
         assert_eq!(tight.objects[0].kind, Kind::Circle);
+    }
+
+    #[test]
+    fn smooths_weird_sliders_and_sudden_fast_moves() {
+        let timing = vec![TimingPoint::red(0.0, 357.14, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.6, od: 9.1, slider_multiplier: 2.2, ..Default::default() };
+        // 自己交差＋ぐるぐる巻きスライダー
+        bm.objects.push(HitObject {
+            kind: Kind::Slider,
+            curve: 'B',
+            points: vec![(320, 120), (140, 260), (340, 260), (180, 100), (260, 160)],
+            slides: 1,
+            length: 420.0,
+            end_time: 268,
+            ..HitObject::circle(0, 200, 160)
+        });
+        // 1/4拍 (89ms) で 3.2 直径以上飛ぶ急な配置
+        bm.objects.push(HitObject::circle(357, 460, 340));
+        bm.objects.push(HitObject::circle(446, 50, 60));
+
+        assert!(!weird_slider_indices(&bm).is_empty());
+        assert_eq!(sudden_fast_move_indices(&bm, 6.4), vec![2]);
+
+        assert!(calm_weird_sliders(&mut bm) >= 1);
+        assert!(weird_slider_indices(&bm).is_empty());
+        assert!(calm_sudden_fast_moves(&mut bm, 6.4) >= 1);
+        assert!(sudden_fast_move_indices(&bm, 6.4).is_empty());
     }
 }

@@ -1090,7 +1090,8 @@ async fn fix_song(State(app): Shared, Url(id): Url<String>, body: Option<Json<Fi
                 if target_map.is_some_and(|id| id != e.id) {
                     continue;
                 }
-                let (changed, acts) = rc::fix_map(&mut e.made.beatmap, audio_ms, preview_ms);
+                let (changed, acts) =
+                    rc::fix_map_with_stars(&mut e.made.beatmap, audio_ms, preview_ms, Some(e.made.stars));
                 if changed {
                     any_map_changed = true;
                     e.made.issues = check::problems(&e.made.beatmap, audio_ms);
