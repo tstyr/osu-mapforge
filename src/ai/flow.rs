@@ -49,12 +49,33 @@ const MIN_SLIDER_BEATS: f64 = 0.18;
 pub const MAX_SLIDER_PX_S: f64 = 1150.0;
 const MAX_SLIDER_W: f64 = 472.0;
 const MAX_SLIDER_H: f64 = 344.0;
-/// 極端に遅い・長すぎる暴走スライダーを円に直す基準
-pub const SLOW_SLIDER_MS: i32 = 1500;
-pub const SLOW_SLIDER_PX_S: f64 = 150.0;
-pub const MAX_SLIDER_MS: i32 = 4000;
 /// スライダー終了直後に 3 連打以上が来るのを避ける間隔（拍）
 const SLIDER_TO_BURST_BEATS: f64 = 0.55;
+
+pub fn slider_px_per_sec(o: &HitObject) -> f64 {
+    let dur = (o.end() - o.time).max(1) as f64;
+    o.length * o.slides.max(1) as f64 * 1000.0 / dur
+}
+
+/// 極端に遅い・長すぎる暴走スライダーか（低BPM曲の通常の遅いスライダーは除外）
+pub fn is_slow_or_long_slider(bm: &Beatmap, o: &HitObject) -> bool {
+    if o.kind != Kind::Slider {
+        return false;
+    }
+    let dur = (o.end() - o.time).max(1);
+    let px_s = slider_px_per_sec(o);
+    let base_px_s = bm.slider_multiplier * 100.0 * 1000.0 / bm.red_at(o.time as f64).beat_length;
+    dur > 3200 || (dur >= 1200 && (px_s < 230.0 || px_s < 0.48 * base_px_s))
+}
+
+/// 現実的でない高回数リピートのバズスライダーか
+pub fn is_buzz_slider(o: &HitObject) -> bool {
+    if o.kind != Kind::Slider || o.slides < 5 {
+        return false;
+    }
+    let dur = (o.end() - o.time).max(1) as f64;
+    dur / (o.slides as f64) < 110.0 || o.slides >= 8
+}
 
 #[derive(Clone, Copy)]
 struct Profile {
@@ -416,31 +437,87 @@ fn set_sv_at(bm: &mut Beatmap, time: f64, sv: f64) {
     bm.timing.insert(idx, tp);
 }
 
-/// 暴走した極端に遅い・長いスライダーを円に直し、速すぎる／画面に収まらないスライダーは
-/// 緑線 SV と形を同じ比率で縮めて遊びやすくする。(円化件数, 縮小件数) を返す。
+fn slider_to_circles(bm: &Beatmap, o: &HitObject, next_time: Option<i32>) -> Vec<HitObject> {
+    let dur = o.end() - o.time;
+    if dur < 600 {
+        let mut c = to_circle(o);
+        crate::osufile::fit_inside(&mut c);
+        return vec![c];
+    }
+    let beat = bm.red_at(o.time as f64).beat_length;
+    let step = (beat / 2.0).max(120.0);
+    let path = curve_path(o, 8.0);
+    let limit = next_time.map_or(o.end(), |t| o.end().min(t - (step * 0.6) as i32));
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    loop {
+        let t = o.time + (k as f64 * step).round() as i32;
+        if k > 0 && t > limit {
+            break;
+        }
+        let u = ((t - o.time) as f64 / dur.max(1) as f64).clamp(0.0, 1.0);
+        let pos = if path.len() >= 2 && o.slides == 1 {
+            let f = u * (path.len() - 1) as f64;
+            let idx = (f.floor() as usize).min(path.len() - 2);
+            let frac = f - idx as f64;
+            (
+                path[idx].0 + (path[idx + 1].0 - path[idx].0) * frac,
+                path[idx].1 + (path[idx + 1].1 - path[idx].1) * frac,
+            )
+        } else if path.len() >= 2 {
+            if k % 2 == 0 { path[0] } else { *path.last().unwrap() }
+        } else {
+            head(o)
+        };
+        let mut c = HitObject {
+            new_combo: k == 0 && o.new_combo,
+            hitsound: if k == 0 { o.edge_sounds.first().copied().unwrap_or(o.hitsound) } else { 0 },
+            sample: if k == 0 { o.edge_samples.first().copied().unwrap_or(o.sample) } else { o.sample },
+            volume: o.volume,
+            ..HitObject::circle(
+                t,
+                pos.0.round().clamp(24.0, WIDTH - 24.0) as i32,
+                pos.1.round().clamp(24.0, HEIGHT - 24.0) as i32,
+            )
+        };
+        crate::osufile::fit_inside(&mut c);
+        out.push(c);
+        k += 1;
+        if o.slides == 1 && dur < 900 && k >= 2 {
+            break;
+        }
+    }
+    out
+}
+
+/// 暴走した極端に遅い・長い・高リピートスライダーを拍刻みの円列に直し、
+/// 速すぎる／画面に収まらないスライダーは緑線 SV と形を同じ比率で縮めて遊びやすくする。
+/// (円化件数, 縮小件数) を返す。
 pub fn calm_extreme_sliders(bm: &mut Beatmap) -> (usize, usize) {
     if bm.game() != crate::osufile::Mode::Std || !bm.has_red() {
         return (0, 0);
     }
     let first_red = bm.timing.iter().find(|p| p.uninherited).map_or(0.0, |p| p.time);
+    let orig_objs = std::mem::take(&mut bm.objects);
     let sv_pairs: Vec<(f64, f64)> =
-        bm.objects.iter().map(|o| (bm.sv_at(o.time as f64), bm.sv_at(o.end() as f64))).collect();
-    let mut slowed = 0usize;
-    let mut scaled = 0usize;
-    for i in 0..bm.objects.len() {
-        if bm.objects[i].kind != Kind::Slider {
+        orig_objs.iter().map(|o| (bm.sv_at(o.time as f64), bm.sv_at(o.end() as f64))).collect();
+    let mut out = Vec::with_capacity(orig_objs.len());
+    let (mut slowed, mut scaled) = (0usize, 0usize);
+
+    for i in 0..orig_objs.len() {
+        let mut o = orig_objs[i].clone();
+        if o.kind != Kind::Slider {
+            out.push(o);
             continue;
         }
-        let dur = (bm.objects[i].end() - bm.objects[i].time).max(1);
-        let total_len = bm.objects[i].length * bm.objects[i].slides.max(1) as f64;
-        let px_s = total_len * 1000.0 / dur as f64;
-        if (dur >= SLOW_SLIDER_MS && px_s < SLOW_SLIDER_PX_S) || dur > MAX_SLIDER_MS {
-            bm.objects[i] = to_circle(&bm.objects[i]);
-            crate::osufile::fit_inside(&mut bm.objects[i]);
+        let next_t = orig_objs.get(i + 1).map(|n| n.time);
+        if is_slow_or_long_slider(bm, &o) || is_buzz_slider(&o) {
+            out.extend(slider_to_circles(bm, &o, next_t));
             slowed += 1;
             continue;
         }
-        let pts = curve_path(&bm.objects[i], 8.0);
+        let px_s = slider_px_per_sec(&o);
+        let pts = curve_path(&o, 8.0);
         let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
         for &(px, py) in &pts {
             lo_x = lo_x.min(px);
@@ -460,41 +537,41 @@ pub fn calm_extreme_sliders(bm: &mut Beatmap) -> (usize, usize) {
             factor = factor.min(MAX_SLIDER_H / h);
         }
         if factor >= 0.99 {
+            out.push(o);
             continue;
         }
         let (orig_sv, restore_sv) = sv_pairs[i];
-        let o_time = bm.objects[i].time as f64;
-        let o_end = bm.objects[i].end_time as f64;
+        let o_time = o.time as f64;
+        let o_end = o.end_time as f64;
         if o_time + 1.0 < first_red || orig_sv * factor < 0.1 {
-            bm.objects[i] = to_circle(&bm.objects[i]);
-            crate::osufile::fit_inside(&mut bm.objects[i]);
+            out.extend(slider_to_circles(bm, &o, next_t));
             slowed += 1;
             continue;
         }
         let new_sv = (orig_sv * factor).clamp(0.1, 10.0);
         let k = new_sv / orig_sv;
-        let (hx, hy) = (bm.objects[i].x as f64, bm.objects[i].y as f64);
-        bm.objects[i].length *= k;
-        for p in &mut bm.objects[i].points {
+        let (hx, hy) = (o.x as f64, o.y as f64);
+        o.length *= k;
+        for p in &mut o.points {
             p.0 = (hx + (p.0 as f64 - hx) * k).round() as i32;
             p.1 = (hy + (p.1 as f64 - hy) * k).round() as i32;
         }
-        if bm.objects[i].points.iter().all(|p| *p == (bm.objects[i].x, bm.objects[i].y)) {
-            bm.objects[i] = to_circle(&bm.objects[i]);
-            crate::osufile::fit_inside(&mut bm.objects[i]);
+        if o.points.iter().all(|p| *p == (o.x, o.y)) {
+            out.extend(slider_to_circles(bm, &o, next_t));
             slowed += 1;
             continue;
         }
-        crate::osufile::fit_inside(&mut bm.objects[i]);
+        crate::osufile::fit_inside(&mut o);
         let has_tp_at_end = bm.timing.iter().any(|p| p.time > o_time + 1.0 && p.time <= o_end + 2.0);
         set_sv_at(bm, o_time, new_sv);
         if !has_tp_at_end {
             set_sv_at(bm, o_end + 1.0, restore_sv);
         }
-        let want_end = (bm.objects[i].time as f64 + bm.slider_duration(&bm.objects[i])).round() as i32;
-        bm.objects[i].end_time = want_end;
+        o.end_time = (o.time as f64 + bm.slider_duration(&o)).round() as i32;
+        out.push(o);
         scaled += 1;
     }
+    bm.objects = out;
     (slowed, scaled)
 }
 
@@ -1086,9 +1163,12 @@ mod tests {
                 <= 3.0
         );
         assert!(bm.objects[0].x >= 0);
-        assert_eq!(bm.objects[1].kind, Kind::Circle);
+        // 8秒超えスロースライダーは複数個の円に置き換わって空白を残さない
+        assert!(bm.objects.len() >= 10);
+        let tail_idx = bm.objects.len() - 4;
+        assert!(bm.objects[1..tail_idx].iter().all(|o| o.kind == Kind::Circle));
 
         calm_sliders(&mut bm);
-        assert_eq!(bm.objects[2].kind, Kind::Circle);
+        assert_eq!(bm.objects[tail_idx].kind, Kind::Circle);
     }
 }
