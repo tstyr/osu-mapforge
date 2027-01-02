@@ -133,6 +133,18 @@ dialog::backdrop { background: #26204899; }
 dialog h2 { margin: 0 0 6px; font-size: 19px; }
 dialog label { display: grid; gap: 4px; margin: 12px 0; }
 dialog .go { width: auto; padding: 6px 22px; font-size: 15px; }
+#rc { width: min(600px, 94vw); }
+.rc-summary { font-weight: 700; margin: 10px 0 6px; }
+.rc-result { white-space: pre-wrap; background: #e8f8ed; border-radius: 8px; padding: 8px 10px; color: var(--ink); }
+.rc-body { max-height: 52vh; overflow-y: auto; display: grid; gap: 10px; margin: 10px 0; }
+.rc-body h3 { font-size: 14px; margin: 0 0 4px; border-bottom: 1.5px solid var(--line); padding-bottom: 2px; }
+.rc-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.rc-list li { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; font-size: 13px; }
+.rc-badge { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 99px; color: #fff; }
+.rc-badge.error { background: var(--alert); }
+.rc-badge.warn { background: #b26b00; }
+.rc-fixtag { font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--leaf); color: var(--ink); font-weight: 700; margin-left: auto; }
+.rc-ok { margin: 2px 0; color: #1d6f3d; font-weight: 700; font-size: 13px; }
 
 @media (max-width: 860px) {
   #app { grid-template: auto auto auto / minmax(0, 1fr); height: auto; }

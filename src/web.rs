@@ -26,6 +26,7 @@ use crate::generate::{Engine, Hints, Options};
 use crate::osufile::{Kind, Mode, curve_path, safe_name};
 use crate::paths;
 use crate::project::{self, Maker, Project, plan};
+use crate::rc;
 use crate::roman::romanize;
 use crate::store::{self, Entry};
 use crate::style::{self, Style};
@@ -333,6 +334,8 @@ fn app(device: Device, local: bool, urls: Vec<String>) -> Router {
         .route("/api/song/{id}/map/{map}", delete(drop_map))
         .route("/api/song/{id}/map/{map}/remake", post(remake_one))
         .route("/api/song/{id}/redo", post(redo))
+        .route("/api/song/{id}/check", get(check_song))
+        .route("/api/song/{id}/fix", post(fix_song))
         .route("/api/song/{id}/osz", post(osz))
         .route("/api/song/{id}/video/{map}", post(make_video))
         .route("/api/video/{token}", get(get_video))
@@ -976,6 +979,105 @@ async fn get_video(State(app): Shared, Url(token): Url<String>) -> Result<Respon
     let (_, name) = found.context("動画がもうありません。もう一度書き出してください")?;
     let body = aside(|| Ok(std::fs::read(video_file())?)).await?;
     Ok(download(&name, "video/mp4", body))
+}
+
+#[derive(Deserialize, Default)]
+struct FixForm {
+    #[serde(default)]
+    map: Option<u32>,
+}
+
+fn build_rc_report(s: &Session) -> rc::Report {
+    let maps = s.maps.lock().unwrap();
+    let p = s.project.read().unwrap();
+    let creator = project::creator();
+    let ctx = rc::SetContext {
+        title: &p.song.title,
+        artist: &p.song.artist,
+        title_ascii: &p.song.title_ascii,
+        artist_ascii: &p.song.artist_ascii,
+        creator: &creator,
+        has_background: p.background.is_some(),
+        audio_ms: p.song.features.duration * 1000.0,
+        kiai_start_ms: p.song.kiai.first().map(|k| (k.0 * 1000.0).round() as i32),
+    };
+    let keys: Vec<(Mode, f64, &str)> =
+        maps.iter().map(|e| (e.opt.mode, e.made.stars, e.made.beatmap.version.as_str())).collect();
+    let names = crate::osufile::unique_versions(&keys);
+    let items: Vec<(u32, &str, f64, &crate::osufile::Beatmap)> = maps
+        .iter()
+        .zip(names.iter())
+        .map(|(e, name)| (e.id, name.as_str(), e.made.stars, &e.made.beatmap))
+        .collect();
+    rc::check_set(&ctx, &items)
+}
+
+async fn check_song(State(app): Shared, Url(id): Url<String>) -> Reply {
+    let s = app.session(&id).await?;
+    let report = aside(move || Ok(build_rc_report(&s))).await?;
+    Ok(Json(serde_json::to_value(report).map_err(anyhow::Error::from)?))
+}
+
+async fn fix_song(State(app): Shared, Url(id): Url<String>, body: Option<Json<FixForm>>) -> Reply {
+    let s = app.session(&id).await?;
+    let target_map = body.and_then(|Json(q)| q.map);
+    let (actions, v, report) = aside(move || {
+        let mut actions = Vec::new();
+        {
+            let mut maps = s.maps.lock().unwrap();
+            let (audio_ms, preview_ms, meta_changed) = {
+                let mut p = s.project.write().unwrap();
+                let audio_ms = p.song.features.duration * 1000.0;
+                let kiai = p.song.kiai.first().map(|k| (k.0 * 1000.0).round() as i32);
+                let fallback = (audio_ms * 0.35).round() as i32;
+                let preview_ms = kiai.unwrap_or(fallback).clamp(0, audio_ms.max(0.0).round() as i32);
+                let mut meta_changed = false;
+                if target_map.is_none() {
+                    let song = &mut p.song;
+                    let fixed = rc::fix_ascii(
+                        &song.title,
+                        &song.artist,
+                        &mut song.title_ascii,
+                        &mut song.artist_ascii,
+                    );
+                    if !fixed.is_empty() {
+                        meta_changed = true;
+                        actions.extend(fixed);
+                    }
+                }
+                (audio_ms, preview_ms, meta_changed)
+            };
+            let keys: Vec<(Mode, f64, &str)> =
+                maps.iter().map(|e| (e.opt.mode, e.made.stars, e.made.beatmap.version.as_str())).collect();
+            let names = crate::osufile::unique_versions(&keys);
+            let mut any_map_changed = false;
+            for (e, name) in maps.iter_mut().zip(names) {
+                if target_map.is_some_and(|id| id != e.id) {
+                    continue;
+                }
+                let (changed, acts) = rc::fix_map(&mut e.made.beatmap, audio_ms, preview_ms);
+                if changed {
+                    any_map_changed = true;
+                    e.made.issues = check::problems(&e.made.beatmap, audio_ms);
+                    if let Ok(st) = check::stars(&e.made.beatmap) {
+                        e.made.stars = st;
+                    }
+                    for a in acts {
+                        actions.push(format!("{name}: {a}"));
+                    }
+                }
+            }
+            if meta_changed || any_map_changed {
+                maps.sort_by(|a, b| a.opt.mode.cmp(&b.opt.mode).then(a.made.stars.total_cmp(&b.made.stars)));
+                s.save(&maps)?;
+            }
+        }
+        let v = view(&s)?;
+        let report = build_rc_report(&s);
+        Ok((actions, v, report))
+    })
+    .await?;
+    Ok(Json(json!({ "actions": actions, "report": report, "view": v })))
 }
 
 async fn osz(State(app): Shared, Url(id): Url<String>) -> Result<Response, Fail> {

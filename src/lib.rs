@@ -15,6 +15,7 @@ pub mod osufile;
 pub mod paths;
 mod placement;
 pub mod project;
+pub mod rc;
 pub mod rhythm;
 pub mod roman;
 mod store;

@@ -100,6 +100,7 @@
       <span class="info" id="info"></span>
       <button type="button" id="remakeOne" hidden>この難易度を作り直す</button>
       <button type="button" id="redo" hidden title="下の帯をドラッグして範囲を選ぶと押せます">選んだ範囲を作り直す</button>
+      <button type="button" id="rcOpen" hidden>基準チェック</button>
       <button type="button" id="video" hidden>オートの動画を保存</button>
       <button type="button" class="get" id="get" hidden>.osz を保存</button>
     </div>
@@ -128,6 +129,17 @@
     <p class="hint" id="toolNote">最初の1回だけ、動画を作る道具（danser、約35MB）をダウンロードします。</p>
     <p class="error" id="skinError" role="alert" hidden></p>
     <div class="row end"><button type="button" id="shootCancel">やめる</button><button class="go" id="shootGo">動画を作る</button></div>
+  </form>
+</dialog>
+<dialog id="rc">
+  <form method="dialog" id="rcForm">
+    <h2>技術チェック（Ranked 基準）</h2>
+    <p class="hint">※ AI 生成譜面は公式 Ranked の対象外です。ここでの確認・修正は技術的な整合性の点検用です。</p>
+    <p id="rcSummary" class="rc-summary"></p>
+    <p id="rcResult" class="hint rc-result" role="status" hidden></p>
+    <div id="rcBody" class="rc-body"></div>
+    <p class="error" id="rcError" role="alert" hidden></p>
+    <div class="row end"><button type="button" id="rcClose">閉じる</button><button type="button" class="go" id="rcFix" disabled>直せる所を自動修正</button></div>
   </form>
 </dialog>
 <script src="/app.js"></script>

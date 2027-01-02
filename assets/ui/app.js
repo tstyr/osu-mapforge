@@ -68,6 +68,8 @@ function sync() {
   $("redo").hidden = !maps.length;
   $("redo").disabled = busy || !sel;
   $("redo").title = sel ? "選んだ範囲だけ作り直します" : "下の帯をドラッグして範囲を選ぶと押せます";
+  $("rcOpen").hidden = !maps.length;
+  $("rcOpen").disabled = busy;
   $("get").hidden = !maps.length || busy;
   $("video").hidden = !maps.length || busy || maps[cur]?.mode !== "osu"; // 動画の道具が対応していない
   $("remake").hidden = !maps.length || song?.stale; $("make").textContent = !maps.length ? `譜面を${total()}個作る` : song.stale ? `今の拍で${total()}個作り直す` : `${total()}個追加する`; $("make").disabled = $("remake").disabled = !total();
@@ -591,6 +593,55 @@ $("remakeOne").onclick = () => {
 $("redo").onclick = () => long(async () => {
   maps[cur] = number(await wait(await post(`/api/song/${song.id}/redo`, { map: maps[cur].id, start: sel[0], end: sel[1] }))); listMaps();
 });
+function renderRc(rep) {
+  $("rcSummary").textContent = rep.errors || rep.warnings
+    ? `要修正 ${rep.errors}件 / 注意 ${rep.warnings}件 / 自動修正できる項目 ${rep.fixable}件`
+    : "技術的な問題は見つかりませんでした";
+  $("rcFix").disabled = !rep.fixable;
+  const makeList = (items) => {
+    const ul = document.createElement("ul"); ul.className = "rc-list";
+    for (const f of items) {
+      const li = document.createElement("li"), badge = document.createElement("span"), msg = document.createElement("span");
+      badge.className = `rc-badge ${f.severity}`; badge.textContent = f.severity === "error" ? "要修正" : "注意";
+      msg.textContent = f.message; li.append(badge, msg);
+      if (f.fixable) { const fx = document.createElement("span"); fx.className = "rc-fixtag"; fx.textContent = "自動修正可"; li.append(fx); }
+      ul.append(li);
+    }
+    return ul;
+  };
+  const blocks = [];
+  if (rep.set_findings.length) {
+    const sec = document.createElement("section"), h = document.createElement("h3");
+    h.textContent = "セット全体"; sec.append(h, makeList(rep.set_findings)); blocks.push(sec);
+  }
+  for (const m of rep.maps) {
+    const sec = document.createElement("section"), h = document.createElement("h3");
+    h.textContent = `${m.name}（★${m.stars.toFixed(2)}、プレイ時間 ${mmss(m.drain_ms)}）`;
+    sec.append(h);
+    if (m.findings.length) sec.append(makeList(m.findings));
+    else { const ok = document.createElement("p"); ok.className = "rc-ok"; ok.textContent = "OK"; sec.append(ok); }
+    blocks.push(sec);
+  }
+  $("rcBody").replaceChildren(...blocks);
+}
+$("rcOpen").onclick = async () => {
+  $("rcError").hidden = $("rcResult").hidden = true; $("rcFix").disabled = true;
+  $("rcSummary").textContent = "確認しています…"; $("rcBody").replaceChildren();
+  $("rc").showModal();
+  try { renderRc(await api(`/api/song/${song.id}/check`)); }
+  catch (e) { $("rcSummary").textContent = ""; $("rcError").textContent = e.message; $("rcError").hidden = false; }
+};
+$("rcClose").onclick = () => $("rc").close();
+$("rcFix").onclick = async () => {
+  $("rcError").hidden = true; $("rcFix").disabled = true;
+  try {
+    const r = await post(`/api/song/${song.id}/fix`, {});
+    setAll(r.view); setNames(r.view.song);
+    renderRc(r.report);
+    $("rcResult").textContent = r.actions.length ? `修正しました:\n${r.actions.join("\n")}` : "自動修正できる項目はありませんでした";
+    $("rcResult").hidden = false;
+  } catch (e) { $("rcError").textContent = e.message; $("rcError").hidden = false; }
+};
 $("learnOpen").onclick = () => { $("learnError").hidden = true; $("learn").showModal(); };
 $("learnCancel").onclick = () => $("learn").close();
 $("learnForm").onsubmit = async (e) => {
