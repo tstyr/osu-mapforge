@@ -181,21 +181,54 @@ function stop() {
 }
 function seek(ms) { const p = playing; stop(); pausedAt = Math.max(0, Math.min(ms, buffer.duration * 1000 - 60)); if (p) play(); }
 
+const HIT_KINDS = ["normal", "whistle", "finish", "clap"];
+let hitBuf = {}, hitVer = 0;
+async function loadHits(hasSkin) {
+  const ver = ++hitVer;
+  if (!hasSkin) { hitBuf = {}; return; }
+  const next = {};
+  await Promise.all(HIT_KINDS.map(async (k) => {
+    try {
+      const r = await fetch(`/api/skin/hit/${k}`);
+      if (!r.ok) return;
+      next[k] = await ctx.decodeAudioData(await r.arrayBuffer());
+    } catch {}
+  }));
+  if (ver === hitVer) hitBuf = next;
+}
 const noise = ctx.createBuffer(1, ctx.sampleRate * 0.12, ctx.sampleRate);
 { const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
 function hit(at, kind) {
   const g = ctx.createGain(); g.connect(ctx.destination);
+  if (kind !== "tick" && kind !== "bar" && hitBuf[kind]) {
+    const o = ctx.createBufferSource();
+    o.buffer = hitBuf[kind];
+    o.connect(g);
+    g.gain.setValueAtTime(kind === "finish" ? 0.6 : 0.5, at);
+    o.start(at);
+    return;
+  }
   const o = kind === "tick" || kind === "bar" ? ctx.createOscillator() : ctx.createBufferSource();
   if (o.buffer !== undefined) {
     o.buffer = noise; const f = ctx.createBiquadFilter(); f.type = "bandpass";
-    f.frequency.value = kind === "clap" ? 1700 : kind === "finish" ? 6000 : 900; f.Q.value = 0.8;
+    f.frequency.value = kind === "clap" ? 1700 : kind === "finish" ? 6000 : kind === "whistle" ? 3200 : 900; f.Q.value = 0.8;
     o.connect(f); f.connect(g);
   } else { o.frequency.value = kind === "bar" ? 1760 : 1175; o.connect(g); }
   const len = kind === "finish" ? 0.12 : 0.05;
   g.gain.setValueAtTime(kind === "clap" ? 0.5 : 0.35, at); g.gain.exponentialRampToValueAtTime(0.001, at + len);
   o.start(at); o.stop(at + len);
 }
-const kindOf = (h) => (h & 4 ? "finish" : h & 8 ? "clap" : "normal");
+function playHit(at, h, taiko) {
+  if (taiko) { hit(at, (h & 2 || h & 8) ? "clap" : h & 4 ? "finish" : "normal"); return; }
+  if (Object.keys(hitBuf).length) {
+    hit(at, "normal");
+    if (h & 2 && hitBuf.whistle) hit(at, "whistle");
+    if (h & 4 && hitBuf.finish) hit(at, "finish");
+    if (h & 8 && hitBuf.clap) hit(at, "clap");
+    return;
+  }
+  hit(at, h & 4 ? "finish" : h & 8 ? "clap" : "normal");
+}
 function schedule() {
   if (!playing) return;
   const end = now() + 120, from = nextTick; if (end <= from) return; nextTick = end;
@@ -208,8 +241,8 @@ function schedule() {
   const m = maps[cur];
   if (m && $("hits").checked) for (let i = lower(m.objects, from - 6000); i < m.objects.length; i++) {
     const o = m.objects[i]; if (o.t >= end) break;
-    if (o.t >= from) hit(at(o.t), kindOf(m.mode === "taiko" && o.h & 2 ? o.h | 8 : o.h)); // taiko では口笛の印もカツ
-    if (o.p) for (let k = 1; k <= o.s; k++) { const t = o.t + (o.e - o.t) * k / o.s; if (t >= from && t < end) hit(at(t), kindOf((o.eh || [])[k] || 0)); }
+    if (o.t >= from) playHit(at(o.t), o.p && o.eh?.length ? o.eh[0] : o.h, m.mode === "taiko");
+    if (o.p) for (let k = 1; k <= o.s; k++) { const t = o.t + (o.e - o.t) * k / o.s; if (t >= from && t < end) playHit(at(t), (o.eh || [])[k] || 0, m.mode === "taiko"); }
   }
 }
 function lower(a, t) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m].t < t) lo = m + 1; else hi = m; } return lo; }
@@ -572,7 +605,7 @@ function setStyles(list, pick) {
 async function status() {
   const s = await api("/api/status");
   if (document.activeElement !== $("creator")) $("creator").value = s.creator;
-  aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
+  aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; loadHits(!!s.skin); setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
   sync();
 }

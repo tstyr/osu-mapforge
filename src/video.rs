@@ -124,6 +124,44 @@ pub fn skin() -> Result<Option<Vec<u8>>> {
     skin_file().map(|f| fs::read(&f).context("スキンを読めません")).transpose()
 }
 
+/// スキン (.osk) からヒットサウンド1種を取り出す。kind は normal / whistle / finish / clap。
+pub fn skin_sound(kind: &str) -> Result<Option<(&'static str, Vec<u8>)>> {
+    if !matches!(kind, "normal" | "whistle" | "finish" | "clap") {
+        return Ok(None);
+    }
+    let Some(path) = skin_file() else { return Ok(None) };
+    let data = fs::read(&path).context("スキンを読めません")?;
+    extract_skin_sound(&data, kind)
+}
+
+fn extract_skin_sound(osk: &[u8], kind: &str) -> Result<Option<(&'static str, Vec<u8>)>> {
+    let mut z = zip::ZipArchive::new(Cursor::new(osk)).context("スキン (.osk) を開けません")?;
+    let want: Vec<(String, &'static str)> = ["normal", "soft", "drum"]
+        .into_iter()
+        .flat_map(|set| {
+            [("ogg", "audio/ogg"), ("wav", "audio/wav"), ("mp3", "audio/mpeg")]
+                .into_iter()
+                .map(move |(ext, mime)| (format!("{set}-hit{kind}.{ext}"), mime))
+        })
+        .collect();
+    let names: Vec<String> = z.file_names().flatten().map(|n| n.into_owned()).collect();
+    for (target, mime) in want {
+        for name in &names {
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+            if base == target {
+                let mut f = z.by_name(name)?;
+                if f.size() <= 44 || f.size() > 5_000_000 {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(f.size() as usize);
+                f.read_to_end(&mut buf)?;
+                return Ok(Some((mime, buf)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn check_skin(osk: &[u8]) -> Result<()> {
     let z = zip::ZipArchive::new(Cursor::new(osk)).context("スキン (.osk) を開けません")?;
     let mut names = z.file_names().flatten().map(|n| n.to_lowercase());
@@ -824,5 +862,28 @@ mod tests {
         heard.sort();
         assert!(!r.ok);
         assert_eq!(heard, ["one", "two"]);
+    }
+
+    #[test]
+    fn reads_hitsounds_from_skin() {
+        use std::io::Write;
+        let mut buf = vec![];
+        {
+            let mut z = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("skin.ini", opt).unwrap();
+            z.write_all(b"[General]").unwrap();
+            // 44バイト以下の空 wav は飛ばし、次の ogg を選ぶ
+            z.start_file("normal-hitclap.wav", opt).unwrap();
+            z.write_all(&[0u8; 44]).unwrap();
+            z.start_file("Sub/soft-hitclap.ogg", opt).unwrap();
+            z.write_all(&[1u8; 128]).unwrap();
+            z.finish().unwrap();
+        }
+        let (mime, got) = extract_skin_sound(&buf, "clap").unwrap().unwrap();
+        assert_eq!(mime, "audio/ogg");
+        assert_eq!(got.len(), 128);
+        assert!(extract_skin_sound(&buf, "unknown").unwrap().is_none());
+        assert!(extract_skin_sound(&buf, "finish").unwrap().is_none());
     }
 }

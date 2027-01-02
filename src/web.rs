@@ -265,6 +265,7 @@ fn app(device: Device) -> Router {
         .route("/api/creator", post(set_creator))
         .route("/api/song/{id}/level", post(set_level))
         .route("/api/skin", post(set_skin).delete(no_skin))
+        .route("/api/skin/hit/{kind}", get(skin_hit))
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -850,6 +851,14 @@ async fn set_skin(head: HeaderMap, body: Bytes) -> Reply {
 
 async fn no_skin() -> Reply {
     Ok(Json(aside(|| video::set_skin(None).map(|_| json!({}))).await?))
+}
+
+async fn skin_hit(Url(kind): Url<String>) -> Result<Response, Fail> {
+    let found = aside(move || video::skin_sound(&kind)).await?;
+    let Some((mime, bytes)) = found else {
+        return Err(Fail(StatusCode::NOT_FOUND, "ヒットサウンドがありません".into()));
+    };
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
 }
 
 async fn get_video(State(app): Shared, Url(token): Url<String>) -> Result<Response, Fail> {
