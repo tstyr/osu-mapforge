@@ -416,7 +416,10 @@ fn round(x: f64, digits: i32) -> f64 {
 fn view(s: &Session) -> Result<Value> {
     let song = song_json(s);
     let maps = s.maps.lock().unwrap();
-    let maps = maps.iter().map(map_json).collect::<Result<Vec<_>>>()?;
+    let keys: Vec<(Mode, f64, &str)> =
+        maps.iter().map(|e| (e.opt.mode, e.made.stars, e.made.beatmap.version.as_str())).collect();
+    let names = crate::osufile::unique_versions(&keys);
+    let maps = maps.iter().zip(names).map(|(e, name)| map_json(e, &name)).collect::<Result<Vec<_>>>()?;
     Ok(json!({ "song": song, "maps": maps }))
 }
 
@@ -448,7 +451,7 @@ fn song_json(s: &Session) -> Value {
     })
 }
 
-fn map_json(e: &Entry) -> Result<Value> {
+fn map_json(e: &Entry, name: &str) -> Result<Value> {
     let m = &e.made;
     let b = &m.beatmap;
     let object = |o: &crate::osufile::HitObject| {
@@ -473,7 +476,7 @@ fn map_json(e: &Entry) -> Result<Value> {
     };
     Ok(json!({
         "id": e.id, "how": match e.opt.engine { Engine::Rule => "ルール", Engine::Style => "手本", Engine::Ai => "AI" },
-        "name": b.version, "stars": round(m.stars, 2), "target": m.target, "pp": check::max_pp(b)?.round(),
+        "name": name, "stars": round(m.stars, 2), "target": m.target, "pp": check::max_pp(b)?.round(),
         "ar": b.ar, "od": b.od, "cs": b.cs, "mode": e.opt.mode, "keys": b.keys(), "issues": m.issues, "borrowed": round(m.borrowed, 2),
         "objects": b.objects.iter().map(object).collect::<Vec<_>>(),
     }))
@@ -770,10 +773,13 @@ async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>)
         }
         let p = s.project.read().unwrap().clone();
         e.made = maker.redo(&p, &e.made, &opt, (q.start as i32, q.end as i32), tell)?;
-        let view = map_json(&e)?;
         let mut maps = s.maps.lock().unwrap();
         let i = find(&maps)?;
         maps[i] = e;
+        let keys: Vec<(Mode, f64, &str)> =
+            maps.iter().map(|m| (m.opt.mode, m.made.stars, m.made.beatmap.version.as_str())).collect();
+        let names = crate::osufile::unique_versions(&keys);
+        let view = map_json(&maps[i], &names[i])?;
         s.save(&maps)?;
         Ok(view)
     })

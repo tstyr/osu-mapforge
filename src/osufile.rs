@@ -100,6 +100,61 @@ impl Mode {
     }
 }
 
+/// 同じ難易度名がかぶるとき（`Insane` が複数など）、`Insane 2` のような番号ではなく
+/// 難しさの順が分かる名前（`Light Insane` / `Insane` / `Upper Insane` / `Insane+`）に分ける。
+pub fn unique_versions(items: &[(Mode, f64, &str)]) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().map(|i| i.2.to_string()).collect();
+    let mut groups: std::collections::BTreeMap<(Mode, String), Vec<usize>> = Default::default();
+    for (idx, (mode, _, ver)) in items.iter().enumerate() {
+        groups.entry((*mode, ver.to_string())).or_default().push(idx);
+    }
+    for ((mode, full), mut idxs) in groups {
+        if idxs.len() <= 1 {
+            continue;
+        }
+        idxs.sort_by(|&a, &b| items[a].1.total_cmp(&items[b].1).then(a.cmp(&b)));
+        let (prefix, base) = match mode {
+            Mode::Mania(k) => {
+                let p = format!("{k}K ");
+                (p.clone(), full.strip_prefix(&p).unwrap_or(&full).to_string())
+            }
+            _ => (String::new(), full.clone()),
+        };
+        let labels: Option<Vec<String>> = match idxs.len() {
+            2 => Some(vec![format!("Light {base}"), base.clone()]),
+            3 => Some(vec![format!("Light {base}"), base.clone(), format!("Upper {base}")]),
+            4 => {
+                Some(vec![format!("Light {base}"), base.clone(), format!("Upper {base}"), format!("{base}+")])
+            }
+            _ => None,
+        };
+        match labels {
+            Some(ls) => {
+                for (i, label) in idxs.into_iter().zip(ls) {
+                    out[i] = format!("{prefix}{label}");
+                }
+            }
+            None => {
+                for i in idxs {
+                    out[i] = format!("{prefix}{base} {:.2}", items[i].1);
+                }
+            }
+        }
+    }
+    // 念のため完全な重複だけ番号で外す
+    let mut seen: Vec<String> = Vec::with_capacity(out.len());
+    for name in &mut out {
+        let base = name.clone();
+        let mut k = 2;
+        while seen.contains(name) {
+            *name = format!("{base} {k}");
+            k += 1;
+        }
+        seen.push(name.clone());
+    }
+    out
+}
+
 impl std::fmt::Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
@@ -942,6 +997,33 @@ mod tests {
         assert_eq!(names.len(), 5, "{names:?}");
         assert!(names.iter().any(|n| n.ends_with("[Hard].osu")), "{names:?}");
         assert!(names.iter().all(|n| n.len() <= 100), "{names:?}");
+    }
+
+    #[test]
+    fn unique_versions_avoid_collisions() {
+        let got = unique_versions(&[
+            (Mode::Std, 2.36, "Normal"),
+            (Mode::Std, 4.73, "Insane"),
+            (Mode::Std, 4.76, "Insane"),
+            (Mode::Std, 5.12, "Insane"),
+            (Mode::Mania(4), 4.05, "4K Insane"),
+            (Mode::Mania(4), 4.06, "4K Insane"),
+            (Mode::Mania(4), 4.30, "4K Insane"),
+            (Mode::Mania(4), 4.35, "4K Insane"),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                "Normal",
+                "Light Insane",
+                "Insane",
+                "Upper Insane",
+                "4K Light Insane",
+                "4K Insane",
+                "4K Upper Insane",
+                "4K Insane+",
+            ]
+        );
     }
 
     #[test]

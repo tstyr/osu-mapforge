@@ -18,7 +18,7 @@ const JUMPS: [f64; 5] = [1.0, 1.2, 1.85, 2.2, 2.4];
 /// これより長い連打は流れとして作られたものなので、残す
 const SHORT: usize = 4;
 /// ジャンプの幅の倍率の範囲（広げすぎると全部ジャンプになって遊びにくくなる）
-const NARROW: f64 = 0.85;
+const NARROW: f64 = 0.80;
 const WIDE: f64 = 1.25;
 /// 仕上がりのジャンプの大きさの範囲。`JUMPS` の何倍か
 const SMALL: f64 = 0.9;
@@ -28,6 +28,8 @@ const BIG_FROM: f64 = 1.8;
 const BIG_STOP: f64 = 2.6;
 /// 1つのまとまりを余分に動かしてよい距離の上限（直径が1）
 const MAX_PUSH: f64 = 0.45;
+/// スライダーの終わりから 1/4 拍前後で次に来るノーツが離れすぎているときの上限（直径が1）
+const MAX_FAST_TAIL: f64 = 1.15;
 /// 動きの真ん中は、前後これだけの平均 (ms)
 const AROUND: f64 = 1500.0;
 
@@ -183,6 +185,51 @@ fn stacked(bm: &Beatmap, i: usize) -> bool {
     o.kind != Kind::Spinner && next.kind != Kind::Spinner && beats < 1.1 && far(tail(o), head(next)) < 6.0
 }
 
+/// スライダーの終わりからすぐ次が来る（1/4 拍前後）かどうか。
+/// 譜面を広げるときに引き離さないようにするための判定。
+fn tight_after_slider(bm: &Beatmap, i: usize) -> bool {
+    let o = &bm.objects;
+    let Some(next) = o.get(i + 1) else { return false };
+    let beat = bm.red_at(next.time as f64).beat_length;
+    let gap = (next.time - o[i].end()) as f64 / beat;
+    o[i].kind == Kind::Slider && next.kind != Kind::Spinner && (0.0..0.35).contains(&gap)
+}
+
+/// スライダー終わりからすぐ次に来るノーツが画面端へ大きく飛ぶのを抑える。
+/// ★計算にはほとんど響かないのに、実際に遊ぶと ★+1 以上に難しく感じる原因になる。
+fn cap_fast_tail_jumps(bm: &mut Beatmap) {
+    let size = 2.0 * radius(bm);
+    for i in 0..bm.objects.len().saturating_sub(1) {
+        if !tight_after_slider(bm, i) {
+            continue;
+        }
+        let dt = (bm.objects[i + 1].time - bm.objects[i].end()) as f64;
+        // 遅い曲では少しだけ広めを許す
+        let cap = (MAX_FAST_TAIL * (dt / 100.0).clamp(1.0, 1.35)) * size;
+        let from = tail(&bm.objects[i]);
+        let to = head(&bm.objects[i + 1]);
+        let d = far(from, to);
+        if d <= cap || d < 1e-6 {
+            continue;
+        }
+        let target = (from.0 + (to.0 - from.0) * (cap / d), from.1 + (to.1 - from.1) * (cap / d));
+        let (dx, dy) = ((target.0 - to.0).round() as i32, (target.1 - to.1).round() as i32);
+        let o = &mut bm.objects[i + 1];
+        // スライダー本体は形を保ったまま、画面内に収まる範囲で寄せる
+        let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for p in match o.kind {
+            Kind::Slider => curve_path(o, 8.0),
+            _ => vec![head(o)],
+        } {
+            (lo, hi) = ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)));
+        }
+        let dx = dx.clamp((-lo.0).min(0.0).ceil() as i32, (WIDTH - hi.0).max(0.0).floor() as i32);
+        let dy = dy.clamp((-lo.1).min(0.0).ceil() as i32, (HEIGHT - hi.1).max(0.0).floor() as i32);
+        (o.x, o.y) = (o.x + dx, o.y + dy);
+        o.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+    }
+}
+
 /// 一緒に動かすノーツのまとまり。連打と、重ねてあるノーツは形を変えない。
 struct Group {
     notes: std::ops::Range<usize>,
@@ -198,7 +245,10 @@ fn groups(bm: &Beatmap) -> Vec<Group> {
     let mut out = vec![];
     let mut i = 0;
     while i < o.len() {
-        let n = (i..o.len()).take_while(|k| runs_on(bm, *k) || stacked(bm, *k)).count() + 1;
+        let n = (i..o.len())
+            .take_while(|k| runs_on(bm, *k) || stacked(bm, *k) || tight_after_slider(bm, *k))
+            .count()
+            + 1;
         let notes = i..i + n;
         i += n;
         if o[notes.start].kind == Kind::Spinner {
@@ -269,9 +319,22 @@ fn limits(bm: &Beatmap, stars: f64) -> (f64, f64) {
 
 /// 打ちやすく整え、★を狙いに近づける。整えた譜面とその★を返す。
 pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> {
-    let bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    // 元の★が目標より低いとき、目標に合わせて連打やジャンプを過大に残さない
+    let ref_stars = check::stars(bm)?.min(stars);
+    let mut bm = thin(bm, ref_stars, interp(ref_stars, &STARS, &BURSTS), f);
+    cap_fast_tail_jumps(&mut bm);
     let groups = groups(&bm);
-    let (mut low, mut high) = limits(&bm, stars);
+    let (mut low, mut high) = limits(&bm, ref_stars);
+    // 元のジャンプが同じ★の人の譜面より大きすぎるときは、狙いに届かなくても少し抑える
+    if let Some(now) = jump(&bm) {
+        let human = interp(ref_stars, &STARS, &JUMPS);
+        if now > 1.15 * human {
+            let pull = (1.05 * human / now).clamp(NARROW, 1.0);
+            let calmed = spread(&bm, &groups, pull);
+            let got = check::stars(&calmed)?;
+            return Ok((calmed, got));
+        }
+    }
     let mut best: Option<(Beatmap, f64)> = None;
     // 端まで動かしても届かないことがあるので、先に両端を確かめる
     for share in [low, high].into_iter().map(Some).chain([None; 6]) {
@@ -295,7 +358,8 @@ pub fn smooth(bm: &Beatmap, stars: f64, f: &Features) -> Result<(Beatmap, f64)> 
 /// 一部だけ作り直したものを、まわりの譜面に合わせて整える。jump はまわりのジャンプの大きさ。
 /// 短い範囲の★は当てにならないので、★ではなく幅をそろえる。
 pub fn match_to(bm: &Beatmap, stars: f64, around: Option<f64>, f: &Features) -> Beatmap {
-    let bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    let mut bm = thin(bm, stars, interp(stars, &STARS, &BURSTS), f);
+    cap_fast_tail_jumps(&mut bm);
     match (around, jump(&bm)) {
         (Some(a), Some(b)) => spread(&bm, &groups(&bm), (a / b.max(0.01)).clamp(1.0, WIDE)),
         _ => bm,
@@ -366,6 +430,32 @@ mod tests {
             }
         }
         assert!(jump(&new).unwrap() > 1.3 * jump(&old).unwrap(), "{:?} {:?}", jump(&old), jump(&new));
+    }
+
+    #[test]
+    fn caps_fast_slider_tail_jumps() {
+        let timing = vec![TimingPoint::red(0.0, 375.0, 4)];
+        let mut bm =
+            Beatmap { timing, cs: 4.0, ar: 9.0, od: 8.0, slider_multiplier: 1.6, ..Default::default() };
+        // 頭 (258, 67), 終わり (258, 3), 長さ 60 -> 94ms 後に (257, 384) へ飛ぶ極端な配置
+        let slider = HitObject {
+            kind: Kind::Slider,
+            curve: 'B',
+            points: vec![(258, 3)],
+            slides: 1,
+            length: 60.0,
+            end_time: 73508,
+            ..HitObject::circle(73414, 258, 67)
+        };
+        bm.objects.push(slider);
+        bm.objects.push(HitObject::circle(73602, 257, 384));
+        let size = 2.0 * radius(&bm);
+        assert!(far(tail(&bm.objects[0]), head(&bm.objects[1])) / size > 4.0);
+        cap_fast_tail_jumps(&mut bm);
+        let after = far(tail(&bm.objects[0]), head(&bm.objects[1])) / size;
+        assert!(after <= MAX_FAST_TAIL + 0.05, "{after}");
+        assert_eq!(bm.objects[0].time, 73414);
+        assert_eq!(bm.objects[1].time, 73602);
     }
 
     #[test]

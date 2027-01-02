@@ -101,23 +101,22 @@ impl Project {
         b.timing.iter().filter(|t| t.uninherited).map(beats).eq(now.iter().map(beats))
     }
 
-    /// (ファイル名, 中身)。同じ名前の難易度には番号を付けて区別する。
+    /// (ファイル名, 中身)。かぶる難易度名は `Light Insane` / `Insane` / `Upper Insane` のように分ける。
     pub fn package<'a>(&self, maps: impl IntoIterator<Item = &'a Made>) -> Result<(String, Vec<u8>)> {
+        let maps: Vec<&Made> = maps.into_iter().collect();
+        let keys: Vec<(Mode, f64, &str)> =
+            maps.iter().map(|m| (m.beatmap.game(), m.stars, m.beatmap.version.as_str())).collect();
+        let names = crate::osufile::unique_versions(&keys);
         let mut out: Vec<Beatmap> = vec![];
         let creator = creator();
-        for m in maps {
+        for (m, version) in maps.into_iter().zip(names) {
             let mut b = m.beatmap.clone();
             (b.title, b.artist) = (self.song.title.clone(), self.song.artist.clone());
             (b.title_ascii, b.artist_ascii) = (self.song.title_ascii.clone(), self.song.artist_ascii.clone());
             b.creator = creator.clone();
             b.audio_filename = self.audio.0.clone();
             b.background = self.background.as_ref().map_or(String::new(), |g| g.0.clone());
-            let base = b.version.clone();
-            let mut k = 2;
-            while out.iter().any(|o| o.version == b.version) {
-                b.version = format!("{base} {k}");
-                k += 1;
-            }
+            b.version = version;
             out.push(b);
         }
         let name = safe_name(&format!("{} - {}", self.song.artist, self.song.title)) + ".osz";
