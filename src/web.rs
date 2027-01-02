@@ -1,6 +1,7 @@
-//! ブラウザの画面。自分のPCの中だけで動く (127.0.0.1)。
+//! ブラウザの画面。同じ Wi-Fi や Tailscale などの別端末からも開ける。
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -9,8 +10,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as Url, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as Url, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -68,6 +69,7 @@ struct App {
     queue: Sender<(String, Work)>,
     stop: Arc<AtomicBool>,
     device: Device,
+    urls: Vec<String>,
     /// 最後に書き出した動画の (番号, ファイル名)
     video: Mutex<Option<(String, String)>>,
 }
@@ -101,7 +103,7 @@ fn new_id() -> String {
 }
 
 impl App {
-    fn new(device: Device) -> Arc<Self> {
+    fn new(device: Device, urls: Vec<String>) -> Arc<Self> {
         let (queue, rx) = channel::<(String, Work)>();
         let jobs: Arc<Mutex<HashMap<String, Progress>>> = Arc::default();
         let stop: Arc<AtomicBool> = Arc::default();
@@ -140,6 +142,7 @@ impl App {
             queue,
             stop,
             device,
+            urls,
             video: Mutex::default(),
         })
     }
@@ -219,17 +222,87 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'sta
     tokio::task::spawn_blocking(work).await.context("予期しないエラーが起きました")?
 }
 
-/// 他のサイトから、この画面の API を叩かれないようにする。
-fn is_local(q: &Request) -> bool {
-    let head = |k| q.headers().get(k).and_then(|v| v.to_str().ok());
-    let host = head(header::HOST).unwrap_or("");
-    let name = host.rsplit_once(':').map_or(host, |h| h.0);
-    let origin = head(header::ORIGIN).map(|o| o.split_once("://").map_or(o, |o| o.1));
-    matches!(name, "127.0.0.1" | "localhost") && origin.is_none_or(|o| o == host)
+fn strip_ipv4_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
 }
 
-async fn local_only(q: Request, next: Next) -> Response {
-    if !is_local(&q) {
+fn is_private_or_tailscale(ip: IpAddr) -> bool {
+    match strip_ipv4_mapped(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn host_name(host: &str) -> &str {
+    let h = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(a, _)| a.trim_start_matches('['))
+    } else {
+        host.rsplit_once(':').map_or(host, |(a, _)| a)
+    };
+    h.trim()
+}
+
+fn is_allowed_host(name: &str, local_only: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if local_only {
+        return matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1");
+    }
+    if lower == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return is_private_or_tailscale(ip);
+    }
+    !lower.is_empty()
+        && (!lower.contains('.')
+            || [".local", ".lan", ".home", ".home.arpa", ".ts.net", ".internal"]
+                .iter()
+                .any(|s| lower.ends_with(s)))
+}
+
+/// 他のサイトからの悪用や、LAN / Tailscale 外からのアクセスを防ぐ。
+fn is_allowed(local_only: bool, q: &Request) -> bool {
+    if let Some(ConnectInfo(addr)) = q.extensions().get::<ConnectInfo<SocketAddr>>() {
+        let ip = strip_ipv4_mapped(addr.ip());
+        if local_only {
+            if !ip.is_loopback() {
+                return false;
+            }
+        } else if !is_private_or_tailscale(ip) {
+            return false;
+        }
+    } else if !cfg!(test) {
+        return false;
+    }
+    let head = |k: header::HeaderName| q.headers().get(k).and_then(|v| v.to_str().ok());
+    if (q.uri().path().starts_with("/api/") || q.method() != Method::GET)
+        && q.headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
+    }
+    let host = head(header::HOST).unwrap_or("");
+    if !is_allowed_host(host_name(host), local_only) {
+        return false;
+    }
+    let origin = head(header::ORIGIN).map(|o| o.split_once("://").map_or(o, |o| o.1));
+    origin.is_none_or(|o| o.eq_ignore_ascii_case(host))
+}
+
+async fn guard(State(local): State<bool>, q: Request, next: Next) -> Response {
+    if !is_allowed(local, &q) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut r = next.run(q).await;
@@ -237,7 +310,7 @@ async fn local_only(q: Request, next: Next) -> Response {
     r
 }
 
-fn app(device: Device) -> Router {
+fn app(device: Device, local: bool, urls: Vec<String>) -> Router {
     let file = |kind: &'static str, body: &'static str| {
         get(move || async move { ([(header::CONTENT_TYPE, kind)], body) })
     };
@@ -270,8 +343,8 @@ fn app(device: Device) -> Router {
         .route("/api/style", post(learn))
         .route("/api/style/songs", post(learn_songs))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
-        .layer(middleware::from_fn(local_only))
-        .with_state(App::new(device))
+        .layer(middleware::from_fn_with_state(local, guard))
+        .with_state(App::new(device, urls))
 }
 
 async fn status(State(app): Shared) -> Json<Value> {
@@ -289,6 +362,7 @@ async fn status(State(app): Shared) -> Json<Value> {
         "skin": video::skin_name(),
         "creator": project::creator(),
         "songs": !paths::osu_songs().is_empty(),
+        "urls": &app.urls,
     }))
 }
 
@@ -1002,15 +1076,34 @@ async fn learn_songs(State(app): Shared) -> Reply {
     })
 }
 
-pub fn serve(port: u16, open: bool, device: Device) -> Result<()> {
+fn remote_urls(port: u16) -> Vec<String> {
+    let mut ips = Vec::new();
+    for probe in ["1.1.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "100.100.100.100:80"] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { continue };
+        if sock.connect(probe).is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && let IpAddr::V4(ip) = addr.ip()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    }
+    ips.into_iter().map(|ip| format!("http://{ip}:{port}/")).collect()
+}
+
+pub fn serve(port: u16, open: bool, local: bool, device: Device) -> Result<()> {
+    let bind_ip = if local { "127.0.0.1" } else { "0.0.0.0" };
     let url = format!("http://127.0.0.1:{port}/");
+    let urls = if local { vec![] } else { remote_urls(port) };
     let show = |url: &str| {
         if open {
             open_browser(url);
         }
     };
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        let listener = match tokio::net::TcpListener::bind((bind_ip, port)).await {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && open => {
                 println!("すでに開いているので、その画面を表示します: {url}");
@@ -1023,8 +1116,12 @@ pub fn serve(port: u16, open: bool, device: Device) -> Result<()> {
         };
         let _ = std::fs::remove_file(video_file());
         println!("{url} で開いています。この黒い画面を閉じると終了します");
+        if !urls.is_empty() {
+            println!("別端末から開く: {}", urls.join(" / "));
+        }
         show(&url);
-        axum::serve(listener, app(device)).await?;
+        axum::serve(listener, app(device, local, urls).into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
         Ok(())
     })
 }
@@ -1064,5 +1161,84 @@ mod tests {
         // 空にすると自動に戻る。名前は空にできない
         set_name(&mut name, &mut latin, " ", "");
         assert_eq!((&*name, &*latin), ("ねこ", &*romanize("ねこ")));
+    }
+
+    fn req_with(
+        uri: &str,
+        peer: &str,
+        host: &str,
+        origin: Option<&str>,
+        fetch_site: Option<&str>,
+    ) -> Request {
+        let mut b = Request::builder().uri(uri).header(header::HOST, host);
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(s) = fetch_site {
+            b = b.header("sec-fetch-site", s);
+        }
+        let mut q = b.body(axum::body::Body::empty()).unwrap();
+        q.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        q
+    }
+
+    #[test]
+    fn access_policy_checks_peer_host_origin_and_cross_site() {
+        // LAN・Tailscale 端末から同じオリジンで開ける
+        assert!(is_allowed(
+            false,
+            &req_with(
+                "/api/status",
+                "192.168.0.50:54321",
+                "192.168.0.251:7270",
+                Some("http://192.168.0.251:7270"),
+                Some("same-origin")
+            )
+        ));
+        assert!(is_allowed(
+            false,
+            &req_with("/api/songs", "100.84.10.2:1234", "100.84.163.62:7270", None, None)
+        ));
+        assert!(is_allowed(
+            false,
+            &req_with(
+                "/api/status",
+                "[::ffff:192.168.0.50]:54321",
+                "my-pc.tail123.ts.net:7270",
+                Some("http://my-pc.tail123.ts.net:7270"),
+                None
+            )
+        ));
+        assert!(is_allowed(false, &req_with("/", "127.0.0.1:5000", "[::1]:7270", None, Some("cross-site"))));
+        // 外部 IP・DNS リバインディング・クロスサイト API 呼び出しは拒否
+        assert!(!is_allowed(
+            false,
+            &req_with("/api/status", "8.8.8.8:1234", "192.168.0.251:7270", None, None)
+        ));
+        assert!(!is_allowed(
+            false,
+            &req_with("/api/status", "127.0.0.1:5000", "evil.com:7270", Some("http://evil.com:7270"), None)
+        ));
+        assert!(!is_allowed(
+            false,
+            &req_with("/api/songs", "192.168.0.50:5000", "192.168.0.251:7270", Some("http://evil.com"), None)
+        ));
+        assert!(!is_allowed(
+            false,
+            &req_with("/api/songs", "192.168.0.50:5000", "192.168.0.251:7270", None, Some("cross-site"))
+        ));
+        // --local 指定時はループバックのみ許可
+        assert!(is_allowed(
+            true,
+            &req_with("/api/status", "127.0.0.1:5000", "127.0.0.1:7270", Some("http://127.0.0.1:7270"), None)
+        ));
+        assert!(!is_allowed(
+            true,
+            &req_with("/api/status", "192.168.0.50:5000", "192.168.0.251:7270", None, None)
+        ));
+        assert!(!is_allowed(
+            true,
+            &req_with("/api/status", "127.0.0.1:5000", "192.168.0.251:7270", None, None)
+        ));
     }
 }

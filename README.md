@@ -7,7 +7,7 @@
 
 ## 使い方
 
-[Releases](https://github.com/tstyr/osu-mapforge/releases/latest) から `mapforge-windows-x64.zip` を落として展開し、`mapforge.exe` をダブルクリックすると、ブラウザに画面が開きます。署名のない exe なので、Windows の警告が出たら「詳細情報」→「実行」を押してください。
+[Releases](https://github.com/tstyr/osu-mapforge/releases/latest) から `mapforge-windows-x64.zip` を落として展開し、`mapforge.exe` をダブルクリックすると、ブラウザに画面が開きます。署名のない exe なので、Windows の警告が出たら「詳細情報」→「実行」を押してください。同じ Wi-Fi や Tailscale 内のスマホ・別PCのブラウザからも、起動時に表示される `http://<このPCのIP>:7270/` から同じ画面を開いて作成できます（Windows ファイアウォールの確認が出たら許可してください。自分の PC だけに制限したいときは `mapforge ui --local` で起動します）。
 
 1. 曲を画面に落とす（mp3 / ogg / wav / flac / m4a / opus、30分まで）
 2. 「拍の音を鳴らす」で、拍が曲と合っているか聴く。ずれていたら `÷2` `×2` `裏拍へ` `±5` で直す

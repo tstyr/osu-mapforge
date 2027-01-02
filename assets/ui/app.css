@@ -44,6 +44,7 @@ button, input, select { font: inherit; color: inherit; }
 .recent .open { flex: 1; min-width: 0; text-align: left; }
 .recent b, .recent small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .recent small { color: #c9c5ec; }
+.remote { padding: 0 24px 12px; color: #c9c5ec; text-align: center; overflow-wrap: anywhere; }
 .busy { position: absolute; left: 20px; bottom: 20px; right: 20px; display: flex; justify-content: center; pointer-events: none; }
 .busy button { pointer-events: auto; margin-left: 8px; border-radius: 99px; }
 .setup { padding: 4px 0 8px; }

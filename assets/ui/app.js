@@ -616,6 +616,9 @@ async function status() {
   if (document.activeElement !== $("creator")) $("creator").value = s.creator;
   aiReady = s.ai; videoReady = s.video; $("skinName").textContent = s.skin ?? "標準（danser に付いてくるもの）"; $("skinClear").hidden = !s.skin; loadHits(!!s.skin); setStyles(s.styles, $("style").options.length ? $("style").value : undefined); $("songsRow").hidden = !s.songs;
   $("aiNote").textContent = `AIが全部作る。1譜面に数分。${s.gpu ? `${s.gpu} を使用` : "CPUで動かす（かなり遅い）"}`;
+  const showUrls = s.urls?.length && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+  $("remote").hidden = !showUrls;
+  if (showUrls) $("remote").textContent = `同じ Wi-Fi や Tailscale の別端末から開く: ${s.urls.join(" / ")}`;
   sync();
 }
 status(); listSongs(); listSets(); sync(); frame();

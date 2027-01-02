@@ -28,6 +28,9 @@ enum Cmd {
         /// ブラウザを自動で開かない
         #[arg(long)]
         no_open: bool,
+        /// このPCだけから開く（別端末からつなげない）
+        #[arg(long)]
+        local: bool,
         #[command(flatten)]
         on: Where,
     },
@@ -340,8 +343,8 @@ fn main() {
     let say = |s: &str| println!("{s}");
     let run = || -> Result<()> {
         match Cli::parse().cmd {
-            None => web::serve(7270, true, Device::Auto),
-            Some(Cmd::Ui { port, no_open, on }) => web::serve(port, !no_open, on.device()),
+            None => web::serve(7270, true, false, Device::Auto),
+            Some(Cmd::Ui { port, no_open, local, on }) => web::serve(port, !no_open, local, on.device()),
             Some(Cmd::Make(a)) => make(*a),
             Some(Cmd::Learn { mut paths, name }) => {
                 let given = !paths.is_empty();
