@@ -109,6 +109,175 @@ pub fn make_map(song: &Song, keys: u8, stars: f64, opt: &Options, log: &dyn Fn(&
 /// 間引くのは、多くてもノーツのこの割合まで
 const MOST_EASED: f64 = 0.25;
 
+fn sound_power(sound: &[f32], ms: i32) -> f32 {
+    let at = (ms as f64 / 1000.0 * FPS).round() as usize;
+    sound[at.saturating_sub(1).min(sound.len())..(at + 2).min(sound.len())]
+        .iter()
+        .fold(0f32, |m, v| m.max(*v))
+}
+
+/// ★が狙いに届くように、高すぎるときは同時押しを間引き、足りなければ同時押しや 1/4 拍の流れで補う。
+pub fn match_stars(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f64)>> {
+    let before = check::stars(bm)?;
+    if before > stars {
+        return ease(bm, stars, f);
+    }
+    if before < stars - 0.15 {
+        return sharpen(bm, stars, before, f);
+    }
+    Ok(None)
+}
+
+fn sharpen(bm: &Beatmap, stars: f64, before: f64, f: &Features) -> Result<Option<(Beatmap, f64)>> {
+    let Some(keys) = bm.keys() else { return Ok(None) };
+    if bm.objects.is_empty() || !bm.has_red() {
+        return Ok(None);
+    }
+    let k_usize = keys as usize;
+    let sound = f.mix();
+    let min_gap = 60i32;
+    let jack_gap = if stars >= 6.2 { 75 } else { 125 };
+    let max_chord = ((keys as f64 * if stars >= 7.0 { 0.85 } else { 0.75 }).round() as usize)
+        .clamp(2, k_usize.saturating_sub(1).max(2));
+
+    let mut per_col: Vec<Vec<(i32, i32)>> = vec![vec![]; k_usize];
+    for o in &bm.objects {
+        per_col[o.column(keys) as usize].push((o.time, o.end().max(o.time)));
+    }
+    for v in &mut per_col {
+        v.sort_unstable();
+    }
+
+    let is_free = |per_col: &[Vec<(i32, i32)>], c: usize, t: i32, need_gap: i32| -> Option<i32> {
+        let col = &per_col[c];
+        let idx = col.partition_point(|&(s, _)| s <= t);
+        if idx > 0 {
+            let (ps, pe) = col[idx - 1];
+            if t < pe + need_gap || ps == t {
+                return None;
+            }
+        }
+        if let Some(&(ns, _)) = col.get(idx)
+            && ns < t + need_gap
+        {
+            return None;
+        }
+        let prev_g = idx.checked_sub(1).map_or(10_000, |k| t - col[k].1);
+        let next_g = col.get(idx).map_or(10_000, |&(ns, _)| ns - t);
+        Some(prev_g.min(next_g))
+    };
+
+    // 1. 既存の時刻に同時押しを足す候補（強い音・隙間の広い鍵を優先）
+    let mut rows: Vec<(i32, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bm.objects.len() {
+        let t = bm.objects[i].time;
+        let n = bm.objects[i..].iter().take_while(|o| o.time == t).count();
+        rows.push((t, n));
+        i += n;
+    }
+    let mut raw_chords: Vec<(f64, i32, usize, i32)> = Vec::new();
+    for &(t, n) in &rows {
+        if n >= max_chord {
+            continue;
+        }
+        let p = sound_power(&sound, t) as f64;
+        for c in 0..k_usize {
+            if let Some(gap) = is_free(&per_col, c, t, jack_gap) {
+                let score = p * 10.0 + (gap.min(500) as f64) * 0.01 - n as f64 * 0.8;
+                raw_chords.push((score, t, c, n as i32));
+            }
+        }
+    }
+    raw_chords.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut work_col = per_col.clone();
+    let mut row_count: std::collections::HashMap<i32, usize> = rows.iter().copied().collect();
+    let mut chord_cands: Vec<(i32, usize)> = Vec::new();
+    for &(_, t, c, _) in &raw_chords {
+        let cur = row_count.get(&t).copied().unwrap_or(0);
+        if cur >= max_chord {
+            continue;
+        }
+        if is_free(&work_col, c, t, jack_gap).is_some() {
+            let pos = work_col[c].partition_point(|&(s, _)| s <= t);
+            work_col[c].insert(pos, (t, t));
+            row_count.insert(t, cur + 1);
+            chord_cands.push((t, c));
+        }
+    }
+
+    // 2. 同時押しだけでは届かない場合に、鳴っている区間の 1/2・1 拍の隙間を 1/4・1/2 拍の流れで補う候補
+    let mut powers: Vec<f32> = rows.iter().map(|&(t, _)| sound_power(&sound, t)).collect();
+    powers.sort_by(f32::total_cmp);
+    let mid_pow = powers.get(powers.len() / 3).copied().unwrap_or(0.0);
+    let stream_width = if stars >= 6.8 { 2 } else { 1 };
+    let mut raw_streams: Vec<(f32, i32, usize)> = Vec::new();
+    for w in rows.windows(2) {
+        let (t0, t1) = (w[0].0, w[1].0);
+        let beat = bm.red_at(t0 as f64).beat_length;
+        let dt = (t1 - t0) as f64;
+        if !(0.42 * beat..=1.1 * beat).contains(&dt) {
+            continue;
+        }
+        let mid = (t0 + t1) / 2;
+        let p = sound_power(&sound, mid);
+        if p < mid_pow {
+            continue;
+        }
+        let mut choices: Vec<(i32, usize)> =
+            (0..k_usize).filter_map(|c| is_free(&work_col, c, mid, min_gap).map(|g| (g, c))).collect();
+        choices.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, c) in choices.iter().take(stream_width) {
+            let pos = work_col[c].partition_point(|&(s, _)| s <= mid);
+            work_col[c].insert(pos, (mid, mid));
+            raw_streams.push((p, mid, c));
+        }
+    }
+    raw_streams.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    let mut all_cands: Vec<(i32, usize)> = chord_cands;
+    all_cands.extend(raw_streams.into_iter().map(|(_, t, c)| (t, c)));
+    if all_cands.is_empty() {
+        return Ok(None);
+    }
+
+    let with_extra = |n: usize| -> Result<(Beatmap, f64)> {
+        let mut objects = bm.objects.clone();
+        for &(t, c) in &all_cands[..n] {
+            objects.push(HitObject::circle(t, column_x(c as i32, keys), 192));
+        }
+        objects.sort_by_key(|o| (o.time, o.x));
+        let cand = Beatmap { objects, ..bm.clone() };
+        let got = check::stars(&cand)?;
+        Ok((cand, got))
+    };
+
+    let top = with_extra(all_cands.len())?;
+    if top.1 <= before + 0.05 {
+        return Ok(None);
+    }
+    if top.1 <= stars {
+        return Ok(Some(top));
+    }
+
+    let (mut lo, mut hi) = (0usize, all_cands.len());
+    let mut best = (bm.clone(), before);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        let now = with_extra(mid)?;
+        if (now.1 - stars).abs() < (best.1 - stars).abs() {
+            best = now.clone();
+        }
+        if now.1 < stars {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((best.1 > before + 0.05).then_some(best))
+}
+
 /// ★が狙いより高いとき、同時押しを弱い音から減らして近づける。どの時刻にも1つは残すので、リズムは変わらない。
 /// 減らした譜面とその★を返す。減らす必要がないか、減らせないなら None。
 pub fn ease(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f64)>> {
@@ -118,12 +287,7 @@ pub fn ease(bm: &Beatmap, stars: f64, f: &Features) -> Result<Option<(Beatmap, f
         return Ok(None);
     }
     let sound = f.mix();
-    let power = |ms: i32| {
-        let at = (ms as f64 / 1000.0 * FPS).round() as usize;
-        sound[at.saturating_sub(1).min(sound.len())..(at + 2).min(sound.len())]
-            .iter()
-            .fold(0f32, |m, v| m.max(*v))
-    };
+    let power = |ms: i32| sound_power(&sound, ms);
     let o = &bm.objects;
     // 同じ鍵を前に押してからの間。短いものほど、除くと押しやすくなる
     let mut last = vec![i32::MIN / 2; keys as usize];
@@ -433,6 +597,12 @@ mod tests {
         }
         let (b, _) = ease(&m.beatmap, 1.0, &s.features).unwrap().unwrap();
         assert!(b.objects.len() as f64 >= old.len() as f64 * (1.0 - MOST_EASED));
+
+        // 低い目標に届いていないときは同時押し・1/4拍補間で引き上げられる
+        let low = ease(&m.beatmap, 2.5, &s.features).unwrap().unwrap();
+        let high = match_stars(&low.0, 5.2, &s.features).unwrap().unwrap();
+        assert!(high.1 > low.1 + 1.0, "{} -> {}", low.1, high.1);
+        assert!(check::problems(&high.0, s.features.duration * 1000.0).is_empty());
     }
 
     #[test]

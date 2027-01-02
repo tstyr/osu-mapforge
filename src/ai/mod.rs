@@ -3,7 +3,7 @@
 pub mod decode;
 pub mod flow;
 pub mod gpu;
-mod mania;
+pub mod mania;
 pub mod mel;
 pub mod model;
 mod post;
@@ -682,6 +682,7 @@ fn finish_map(
     }
     set_breaks(&mut bm);
     if opt.mode.keys().is_some() {
+        mania::trim_long_holds(&mut bm);
         crate::mania::even_scroll(&mut bm);
     }
     let raw = check::stars(&bm)?;
@@ -690,7 +691,7 @@ fn finish_map(
         _ if range.is_some() => None,
         Mode::Std => Some(flow::smooth(&bm, stars, &song.features, opt.clean)?),
         Mode::Catch => crate::catch::ease(&bm, stars)?,
-        _ => crate::mania::ease(&bm, stars, &song.features)?,
+        _ => crate::mania::match_stars(&bm, stars, &song.features)?,
     };
     if let Some((eased, stars)) = eased {
         (bm, got) = (eased, stars);

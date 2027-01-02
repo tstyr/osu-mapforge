@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::ai::flow;
+use crate::ai::{flow, mania as ai_mania};
 use crate::generate;
 use crate::osufile::{Beatmap, HEIGHT, Kind, Mode, WIDTH, curve_path, fit_inside};
 use crate::roman::romanize;
@@ -209,7 +209,7 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
     }
 
     let (mut oob, mut before, mut after, mut bad_slider) = (0usize, 0usize, 0usize, 0usize);
-    let (mut fast_slider, mut slow_slider) = (0usize, 0usize);
+    let (mut fast_slider, mut slow_slider, mut buzz_slider, mut long_hold) = (0usize, 0usize, 0usize, 0usize);
     let (mut unsnapped, mut unsnapped_fixable) = (0usize, 0usize);
     let (mut overlaps, mut overlaps_fixable) = (0usize, 0usize);
     let (mut short_spin, mut short_spin_wait) = (0usize, 0usize);
@@ -242,13 +242,17 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             bad_slider += 1;
         }
         if bm.game() == Mode::Std && o.kind == Kind::Slider {
-            let dur = (o.end() - o.time).max(1);
-            let px_s = o.length * o.slides.max(1) as f64 * 1000.0 / dur as f64;
-            if (dur >= flow::SLOW_SLIDER_MS && px_s < flow::SLOW_SLIDER_PX_S) || dur > flow::MAX_SLIDER_MS {
+            let px_s = flow::slider_px_per_sec(o);
+            if flow::is_slow_or_long_slider(bm, o) {
                 slow_slider += 1;
+            } else if flow::is_buzz_slider(o) {
+                buzz_slider += 1;
             } else if px_s > flow::MAX_SLIDER_PX_S + 200.0 {
                 fast_slider += 1;
             }
+        }
+        if bm.keys().is_some() && ai_mania::is_runaway_hold(o) {
+            long_hold += 1;
         }
         if bm.game() == Mode::Std && o.kind == Kind::Spinner {
             if o.end_time - o.time < 650 {
@@ -335,6 +339,22 @@ pub fn check_map(bm: &Beatmap, audio_ms: f64) -> Vec<Finding> {
             "slider_too_fast",
             Severity::Warn,
             format!("速すぎるスライダー（1350px/秒超）が {fast_slider} 件あります"),
+            true,
+        ));
+    }
+    if buzz_slider > 0 {
+        out.push(finding(
+            "slider_buzz",
+            Severity::Warn,
+            format!("高回数リピートのバズスライダーが {buzz_slider} 件あります"),
+            true,
+        ));
+    }
+    if long_hold > 0 {
+        out.push(finding(
+            "mania_long_hold",
+            Severity::Warn,
+            format!("極端に長い長押し（3.2秒超）が {long_hold} 件あります"),
             true,
         ));
     }
@@ -566,6 +586,11 @@ pub fn fix_map(bm: &mut Beatmap, audio_ms: f64, default_preview_ms: i32) -> (boo
     if burst_fixed > 0 {
         changed = true;
         actions.push(format!("スライダー終了直後の 3 連打入口 {burst_fixed} 件を円に補正"));
+    }
+    let hold_fixed = ai_mania::trim_long_holds(bm);
+    if hold_fixed > 0 {
+        changed = true;
+        actions.push(format!("極端に長い長押し {hold_fixed} 件を短縮"));
     }
 
     // 3. 画面外補正

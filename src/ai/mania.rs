@@ -148,6 +148,29 @@ const MIN_HOLD: f64 = 30.0;
 const MIN_HOLD_BEATS: f64 = 1.0 / 16.0;
 /// 時刻を整数に丸めた分のゆとり (ms)
 const ROUNDING: f64 = 2.0;
+/// 1本の長押しが極端に長くなって他鍵が止まる暴走を防ぐ上限 (ms)
+pub const MAX_HOLD_MS: i32 = 3200;
+
+pub fn is_runaway_hold(o: &HitObject) -> bool {
+    o.kind == osufile::Kind::Hold && o.end_time - o.time > MAX_HOLD_MS
+}
+
+/// 暴走して極端に長く残った長押し（> 3.2秒）を 4 拍（最大 1.8 秒）までに短縮する。
+pub fn trim_long_holds(bm: &mut Beatmap) -> usize {
+    if bm.keys().is_none() || !bm.has_red() {
+        return 0;
+    }
+    let mut fixed = 0usize;
+    for i in 0..bm.objects.len() {
+        if is_runaway_hold(&bm.objects[i]) {
+            let beat = bm.red_at(bm.objects[i].time as f64).beat_length;
+            let cap = (beat * 4.0).round().clamp(400.0, 1800.0) as i32;
+            bm.objects[i].end_time = bm.objects[i].time + cap;
+            fixed += 1;
+        }
+    }
+    fixed
+}
 
 /// 鍵ごとに見て、重なり、近すぎるもの、短すぎる長押しを直す。
 pub fn tidy(bm: &mut Beatmap) {
