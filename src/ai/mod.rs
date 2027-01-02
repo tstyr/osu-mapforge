@@ -147,6 +147,7 @@ fn eased_log(mode: Mode, raw: f64, got: f64, log: &dyn Fn(&str)) {
     }
 }
 
+#[cfg(test)]
 fn format_eta(elapsed_secs: f64, done: usize, total: usize) -> String {
     if done == 0 || done >= total {
         return String::new();
@@ -158,6 +159,27 @@ fn format_eta(elapsed_secs: f64, done: usize, total: usize) -> String {
     } else {
         format!("（あと約 {}秒）", secs.max(1))
     }
+}
+
+fn format_progress(done: usize, total: usize, elapsed_secs: Option<f64>, tokens: usize) -> String {
+    let mut parts = vec![format!("{done}/{total}")];
+    if let Some(secs) = elapsed_secs {
+        if secs > 0.05 && tokens > 0 {
+            let tps = tokens as f64 / secs;
+            parts.push(format!("{tps:.0} tok/s"));
+        }
+        if done > 1 && done < total {
+            let rem = (secs / (done - 1) as f64 * (total - done) as f64).round() as u64;
+            let eta = if rem >= 60 {
+                let (m, s) = (rem / 60, rem % 60);
+                if s == 0 { format!("あと約 {m}分") } else { format!("あと約 {m}分{s:02}秒") }
+            } else {
+                format!("あと約 {}秒", rem.max(1))
+            };
+            parts.push(eta);
+        }
+    }
+    format!("（{}）", parts.join("、"))
 }
 
 fn rounded_ask(tried: &[(f64, f64)], aim: f64, lift: f64) -> f64 {
@@ -584,6 +606,7 @@ fn attempt_batch(
     let windows = decode::windows(audio.len(), None);
     let mut rngs: Vec<_> = specs.iter().map(|(opt, _, _, _)| fastrand::Rng::with_seed(opt.seed)).collect();
     let mut timer: Option<std::time::Instant> = None;
+    let mut tokens = 0usize;
     let all_events = decode::run_batch(&orders, &timing, &windows, |i, prompts, rules| {
         if model.stop.load(Relaxed) {
             bail!("中止しました");
@@ -596,6 +619,7 @@ fn attempt_batch(
             .map(|((opt, _, _, _), p)| opt.mode.keys().map(|k| mania::Guard::new(k, p)))
             .collect();
         let refs: Vec<&[i64]> = prompts.iter().map(Vec::as_slice).collect();
+        let counting = timer.is_some();
         let got =
             model.write_batch(&audio[windows[i].sample.min(audio.len())..], &refs, rules, |b, logits| {
                 if let Some(g) = &guards[b] {
@@ -604,6 +628,9 @@ fn attempt_batch(
                 }
                 rules.apply(logits, sinces[b], decode::TEMPERATURE);
                 let t = decode::sample(logits, decode::TOP_P, &mut rngs[b]);
+                if counting {
+                    tokens += 1;
+                }
                 if let Some(g) = &mut guards[b] {
                     g.saw(t);
                 }
@@ -613,15 +640,15 @@ fn attempt_batch(
                 t
             });
         let percent = (i + 1) * 100 / windows.len();
-        let eta = match timer {
-            Some(t) => format_eta(t.elapsed().as_secs_f64(), i, windows.len() - 1),
+        let detail = match timer {
+            Some(t) => format_progress(i + 1, windows.len(), Some(t.elapsed().as_secs_f64()), tokens),
             None => {
                 // 最初の窓はセッション準備を含むため、次の窓から見積もる
                 timer = Some(std::time::Instant::now());
-                String::new()
+                format_progress(i + 1, windows.len(), None, 0)
             }
         };
-        tell(percent, &eta);
+        tell(percent, &detail);
         got
     })?;
     all_events
@@ -706,12 +733,14 @@ fn attempt(
     let windows = if empty { vec![] } else { decode::windows(audio.len(), range) };
     let mut rng = fastrand::Rng::with_seed(opt.seed);
     let mut timer: Option<std::time::Instant> = None;
+    let mut tokens = 0usize;
     let events = decode::run(&order, &timing, &windows, range, |i, prompt, rules| {
         if model.stop.load(Relaxed) {
             bail!("中止しました");
         }
         let mut since = None;
         let mut guard = opt.mode.keys().map(|k| mania::Guard::new(k, prompt));
+        let counting = timer.is_some();
         let got = model.write(&audio[windows[i].sample.min(audio.len())..], prompt, rules, |logits| {
             if let Some(g) = &guard {
                 g.apply(logits);
@@ -719,6 +748,9 @@ fn attempt(
             }
             rules.apply(logits, since, decode::TEMPERATURE);
             let t = decode::sample(logits, decode::TOP_P, &mut rng);
+            if counting {
+                tokens += 1;
+            }
             if let Some(g) = &mut guard {
                 g.saw(t);
             }
@@ -728,14 +760,14 @@ fn attempt(
             t
         });
         let percent = (i + 1) * 100 / windows.len();
-        let eta = match timer {
-            Some(t) => format_eta(t.elapsed().as_secs_f64(), i, windows.len() - 1),
+        let detail = match timer {
+            Some(t) => format_progress(i + 1, windows.len(), Some(t.elapsed().as_secs_f64()), tokens),
             None => {
                 timer = Some(std::time::Instant::now());
-                String::new()
+                format_progress(i + 1, windows.len(), None, 0)
             }
         };
-        tell(percent, &eta);
+        tell(percent, &detail);
         got
     })?;
     finish_map(shell, &events, song, stars, ask, opt, range, &silent)
@@ -1172,6 +1204,13 @@ mod tests {
         assert_eq!(format_eta(60.0, 5, 10), "（あと約 1分）");
         assert_eq!(format_eta(90.0, 5, 10), "（あと約 1分30秒）");
         assert_eq!(format_eta(125.0, 5, 10), "（あと約 2分05秒）");
+    }
+
+    #[test]
+    fn progress_formats_counts_tps_and_eta() {
+        assert_eq!(format_progress(1, 20, None, 0), "（1/20）");
+        assert_eq!(format_progress(5, 20, Some(20.0), 2800), "（5/20、140 tok/s、あと約 1分15秒）");
+        assert_eq!(format_progress(20, 20, Some(50.0), 7500), "（20/20、150 tok/s）");
     }
 
     #[test]

@@ -39,7 +39,7 @@ async function wait(started, out = $("busyText")) {
 let tail = Promise.resolve();
 function during(text, fn, quick) {
   if (busy && !quick) return tail;
-  if (!quick) { busy = true; $("busyText").textContent = text; $("busy").hidden = false; sync(); }
+  if (!quick) { observing = null; busy = true; $("busyText").textContent = text; $("busy").hidden = false; sync(); }
   tail = tail.then(async () => {
     $("error").hidden = true;
     try { await fn(); } catch (e) { $("error").textContent = e.message; $("error").hidden = false; if (quick && song) setSong(song); }
@@ -662,6 +662,33 @@ function setStyles(list, pick) {
   const label = (n) => ({ default: "標準（いろいろな作者）", "": "手本なし（配置はルールで補う）" })[n] ?? n;
   $("style").replaceChildren(...all.map((n) => new Option(label(n), n, false, n === first)));
 }
+let observing = null;
+function showObserved(a) {
+  if (!a || busy) return;
+  if (!observing) observing = { song: a.song };
+  else if (a.song) observing.song = a.song;
+  $("busyText").textContent = a.queued ? `${a.text}（待機 ${a.queued}件）` : a.text;
+  $("busy").hidden = false;
+  $("stop").hidden = false;
+  $("stop").disabled = false;
+}
+async function syncActive() {
+  if (busy) return;
+  try {
+    const { active } = await api("/api/active");
+    if (active) {
+      showObserved(active);
+    } else if (observing) {
+      const prev = observing;
+      observing = null;
+      if (!busy) { $("busy").hidden = true; $("stop").hidden = true; }
+      await listSongs();
+      if (song && (!prev.song || song.id === prev.song)) {
+        try { setAll(await api(`/api/song/${song.id}`)); } catch {}
+      }
+    }
+  } catch {}
+}
 async function status() {
   const s = await api("/api/status");
   if (document.activeElement !== $("creator")) $("creator").value = s.creator;
@@ -671,5 +698,8 @@ async function status() {
   $("remote").hidden = !showUrls;
   if (showUrls) $("remote").textContent = `同じ Wi-Fi や Tailscale の別端末から開く: ${s.urls.join(" / ")}`;
   sync();
+  if (s.active) showObserved(s.active);
 }
 status(); listSongs(); listSets(); sync(); frame();
+setInterval(() => { if (!document.hidden) syncActive(); }, 1500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncActive(); });

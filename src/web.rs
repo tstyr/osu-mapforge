@@ -57,6 +57,7 @@ impl Session {
 
 struct Progress {
     text: String,
+    song_id: Option<String>,
     result: Option<Result<Value>>,
 }
 
@@ -67,6 +68,7 @@ struct App {
     /// 手元に残した曲を、二重に開かないための鍵
     opening: tokio::sync::Mutex<()>,
     jobs: Arc<Mutex<HashMap<String, Progress>>>,
+    active: Arc<Mutex<Option<String>>>,
     queue: Sender<(String, Work)>,
     stop: Arc<AtomicBool>,
     device: Device,
@@ -107,8 +109,9 @@ impl App {
     fn new(device: Device, urls: Vec<String>) -> Arc<Self> {
         let (queue, rx) = channel::<(String, Work)>();
         let jobs: Arc<Mutex<HashMap<String, Progress>>> = Arc::default();
+        let active: Arc<Mutex<Option<String>>> = Arc::default();
         let stop: Arc<AtomicBool> = Arc::default();
-        let (table, flag) = (jobs.clone(), stop.clone());
+        let (table, active_slot, flag) = (jobs.clone(), active.clone(), stop.clone());
         // GPU と CPU を取り合わないよう、重い仕事は1つずつ順に行う
         std::thread::spawn(move || {
             let mut maker = Maker::new(device, flag.clone());
@@ -122,6 +125,7 @@ impl App {
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
                 flag.store(false, Relaxed);
+                *active_slot.lock().unwrap() = Some(id.clone());
                 let tell = |s: &str| {
                     if let Some(j) = table.lock().unwrap().get_mut(&id) {
                         j.text = s.to_string();
@@ -134,12 +138,14 @@ impl App {
                 if let Some(j) = table.lock().unwrap().get_mut(&id) {
                     j.result = Some(result);
                 }
+                *active_slot.lock().unwrap() = None;
             }
         });
         Arc::new(Self {
             sessions: Mutex::default(),
             opening: Default::default(),
             jobs,
+            active,
             queue,
             stop,
             device,
@@ -149,11 +155,31 @@ impl App {
     }
 
     fn start(&self, work: impl FnOnce(&mut Maker, &dyn Fn(&str)) -> Result<Value> + Send + 'static) -> Reply {
+        self.start_for(None, work)
+    }
+
+    fn start_for(
+        &self,
+        song_id: Option<String>,
+        work: impl FnOnce(&mut Maker, &dyn Fn(&str)) -> Result<Value> + Send + 'static,
+    ) -> Reply {
         let id = new_id();
-        let first = Progress { text: "順番を待っています".into(), result: None };
+        let first = Progress { text: "順番を待っています".into(), song_id, result: None };
         self.jobs.lock().unwrap().insert(id.clone(), first);
         self.queue.send((id.clone(), Box::new(work))).map_err(|_| anyhow!("処理係が止まっています"))?;
         Ok(Json(json!({ "job": id })))
+    }
+
+    fn active_json(&self) -> Value {
+        let active_id = self.active.lock().unwrap().clone();
+        let Some(id) = active_id else { return Value::Null };
+        let jobs = self.jobs.lock().unwrap();
+        let Some(j) = jobs.get(&id) else { return Value::Null };
+        let queued = jobs
+            .iter()
+            .filter(|(k, v)| **k != id && v.result.is_none() && v.text == "順番を待っています")
+            .count();
+        json!({ "job": id, "song": j.song_id, "text": j.text, "queued": queued })
     }
 
     /// AI を使わない処理（曲の読み込みなど）は、生成中の処理に待たせずすぐ始める。
@@ -163,7 +189,10 @@ impl App {
         work: impl FnOnce(&dyn Fn(&str)) -> Result<Value> + Send + 'static,
     ) -> Reply {
         let id = new_id();
-        self.jobs.lock().unwrap().insert(id.clone(), Progress { text: text.into(), result: None });
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Progress { text: text.into(), song_id: None, result: None });
         let (table, job_id) = (self.jobs.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
             let tell = |s: &str| {
@@ -320,6 +349,7 @@ fn app(device: Device, local: bool, urls: Vec<String>) -> Router {
         .route("/app.css", file("text/css; charset=utf-8", include_str!("../assets/ui/app.css")))
         .route("/app.js", file("text/javascript; charset=utf-8", include_str!("../assets/ui/app.js")))
         .route("/api/status", get(status))
+        .route("/api/active", get(active))
         .route("/api/stop", post(stop))
         .route("/api/ai", post(ai_setup))
         .route("/api/job/{id}", get(job))
@@ -366,7 +396,12 @@ async fn status(State(app): Shared) -> Json<Value> {
         "creator": project::creator(),
         "songs": !paths::osu_songs().is_empty(),
         "urls": &app.urls,
+        "active": app.active_json(),
     }))
+}
+
+async fn active(State(app): Shared) -> Json<Value> {
+    Json(json!({ "active": app.active_json() }))
 }
 
 async fn stop(State(app): Shared) -> Json<Value> {
@@ -732,7 +767,7 @@ async fn make(State(app): Shared, Url(id): Url<String>, Json(q): Json<MakeForm>)
     };
     let sets = q.sets.into_iter().map(|s| (s.mode, s.stars)).collect();
     let todo = plan(&first, sets, holds, ai::setup::ready);
-    app.start(move |maker, tell| {
+    app.start_for(Some(id), move |maker, tell| {
         // 何分もかかるので、鍵を持ち続けないよう写しを使う（音声などは共有される）
         let p = s.project.read().unwrap().clone();
         let (mut added, mut trouble, mut unsaved) = (vec![], vec![], None);
@@ -834,7 +869,7 @@ async fn drop_map(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Rep
 
 async fn remake_one(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Reply {
     let s = app.session(&id).await?;
-    app.start(move |maker, tell| {
+    app.start_for(Some(id), move |maker, tell| {
         let e = {
             let maps = s.maps.lock().unwrap();
             maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?.clone()
@@ -873,7 +908,7 @@ async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>)
     if q.end - q.start < 500.0 {
         return Err(anyhow!("0.5秒以上の範囲を選んでください").into());
     }
-    app.start(move |maker, tell| {
+    app.start_for(Some(id), move |maker, tell| {
         tell("選んだ範囲を作り直しています");
         let find =
             |maps: &[Entry]| maps.iter().position(|m| m.id == q.map).context("その譜面はもうありません");
@@ -902,7 +937,7 @@ async fn redo(State(app): Shared, Url(id): Url<String>, Json(q): Json<RedoForm>)
 async fn make_video(State(app): Shared, Url((id, map)): Url<(String, u32)>) -> Reply {
     let s = app.session(&id).await?;
     let me = app.clone();
-    app.start(move |maker, tell| {
+    app.start_for(Some(id), move |maker, tell| {
         let (name, version, osz) = {
             let maps = s.maps.lock().unwrap();
             let m = maps.iter().find(|m| m.id == map).context("その譜面はもうありません")?;
